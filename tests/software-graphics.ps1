@@ -12,3 +12,6 @@ $k = "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\OpenGLDrivers\MSOGL"
 New-Item -Force $k | Out-Null
 Set-ItemProperty $k DLL mesadrv.dll
 foreach ($p in @{ DriverVersion = 1; Flags = 1; Version = 2 }.GetEnumerator()) { Set-ItemProperty $k $p.Key $p.Value -Type DWord }
+
+# New machines can still be showing Windows' first questions over everything.
+"WWAHost", "UserOOBEBroker", "CloudExperienceHostBroker" | ForEach-Object { Stop-Process -Name $_ -Force -ErrorAction SilentlyContinue }

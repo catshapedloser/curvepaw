@@ -54,6 +54,19 @@ function Doctor($name) {
   $t = Get-Content -Raw "$Out/$name.txt"; Say "--- doctor: $name`n$t---"; $t
 }
 
+# Opens a file directly, so a server's own "are you sure" box can't hold it up.
+function Open($exe, $seconds = 30) {
+  $i = New-Object Diagnostics.ProcessStartInfo $exe; $i.UseShellExecute = $false
+  $p = [Diagnostics.Process]::Start($i); $p.WaitForExit($seconds * 1000)
+}
+function Diagnose {
+  Get-Process CurvePaw, WerFault, installer -ErrorAction SilentlyContinue | ForEach-Object { Say "  process $($_.Id) $($_.Path) '$($_.MainWindowTitle)'" }
+  if (Test-Path "$env:APPDATA\CurvePaw\crash.log") { Say (Get-Content -Raw "$env:APPDATA\CurvePaw\crash.log") }
+  Get-WinEvent -FilterHashtable @{ LogName = "Application"; Level = 2; StartTime = (Get-Date).AddMinutes(-10) } -ErrorAction SilentlyContinue |
+    Where-Object Message -match "CurvePaw" | Select-Object -First 3 | ForEach-Object { Say "  $($_.Message)" }
+}
+trap { Say "STOPPED: $_`n$($_.ScriptStackTrace)"; Diagnose; Shot "stopped"; exit 99 }
+
 $os = Get-CimInstance Win32_OperatingSystem
 Say "$($os.Caption) $($os.Version) $env:PROCESSOR_ARCHITECTURE, admin: $(([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole('Administrators'))"
 $installed = "$env:LOCALAPPDATA\Programs\CurvePaw\CurvePaw.exe"
@@ -67,15 +80,15 @@ $data = "$env:APPDATA\CurvePaw"
 $dl = New-Item -ItemType Directory -Force "$env:TEMP\a download & more"
 Copy-Item $Exe "$dl\CurvePaw.exe"
 Set-Content "$dl\CurvePaw.exe" -Stream Zone.Identifier "[ZoneTransfer]`r`nZoneId=3"
-$p = Start-Process "$dl\CurvePaw.exe" -PassThru
-Check "the download finishes by itself" ($p.WaitForExit(30000))
+Check "the download finishes by itself" (Open "$dl\CurvePaw.exe")
 Check "its window opens" (WaitFor 30 { (Window) -ne [IntPtr]::Zero })
 Start-Sleep 3
 Shot "first-open"
 Check "installed the same file" ((Test-Path $installed) -and (Get-FileHash $installed).Hash -eq (Get-FileHash $Exe).Hash)
 $run = @(Get-Process CurvePaw -ErrorAction SilentlyContinue)
-Check "runs from its own folder, once" ($run.Count -eq 1 -and $run[0].Path -eq $installed)
+Check "runs from its own folder, once" ($run.Count -eq 1 -and $run[0].Path -eq $installed) "$($run.Count): $($run.Path -join ', ')"
 Check "window is in front" ([W]::GetForegroundWindow() -eq (Window))
+if ($script:bad) { Diagnose }
 $sh = New-Object -ComObject WScript.Shell
 foreach ($l in $start, $desktop, $doctorLink) { Check "shortcut $(Split-Path $l -Leaf)" ((Test-Path $l) -and $sh.CreateShortcut($l).TargetPath -eq $installed) $l }
 $id = (New-Object -ComObject Shell.Application).NameSpace((Split-Path $start)).ParseName((Split-Path $start -Leaf)).ExtendedProperty("System.AppUserModel.ID")
@@ -85,7 +98,7 @@ Check "no download mark on the installed copy" (-not (Get-Item $installed -Strea
 
 # The same file again: one copy, and it comes to the front.
 Remove-Item $desktop
-Start-Process "$dl\CurvePaw.exe" -Wait; Start-Sleep 3
+Open "$dl\CurvePaw.exe" | Out-Null; Start-Sleep 3
 Check "opening it again keeps one copy" (@(Get-Process CurvePaw).Count -eq 1)
 Check "a deleted desktop shortcut stays deleted" (-not (Test-Path $desktop))
 
@@ -140,7 +153,7 @@ if (-not $p.HasExited) { $p.Kill() }
 Copy-Item $Exe "$dl\New.exe"
 $s = [IO.File]::OpenWrite("$dl\New.exe"); $s.Seek(0, "End") | Out-Null; $s.Write([byte[]](1..16), 0, 16); $s.Close()
 $was = (Get-Process CurvePaw).Id
-Start-Process "$dl\New.exe" -Wait
+Open "$dl\New.exe" | Out-Null
 Check "an update replaces the running copy" (WaitFor 30 { $q = @(Get-Process CurvePaw); $q.Count -eq 1 -and $q[0].Id -ne $was -and (Get-FileHash $installed).Hash -eq (Get-FileHash "$dl\New.exe").Hash })
 Check "the profile survives an update" ((Get-Content -Raw "$data\profile.json" | ConvertFrom-Json).setup_done)
 Start-Sleep 3; Shot "updated"
