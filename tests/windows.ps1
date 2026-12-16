@@ -46,12 +46,12 @@ function ClickAt($x, $y) {
   [W]::ClientToScreen($h, [ref]$p) | Out-Null
   [W]::SetCursorPos($p.X, $p.Y) | Out-Null; Start-Sleep -Milliseconds 250
   [W]::mouse_event(2, 0, 0, 0, [IntPtr]::Zero); Start-Sleep -Milliseconds 80; [W]::mouse_event(4, 0, 0, 0, [IntPtr]::Zero)
-  Start-Sleep -Milliseconds 900
+  Start-Sleep -Milliseconds $pause
 }
-function Doctor($name) {
+function Doctor($name, [switch]$quiet) {
   $p = Start-Process $installed -ArgumentList "--doctor", "--report", "`"$Out/$name.txt`"" -PassThru
   if (-not $p.WaitForExit(40000)) { Check "doctor answers ($name)" $false; $p.Kill(); return "" }
-  $t = Get-Content -Raw "$Out/$name.txt"; Say "--- doctor: $name`n$t---"; $t
+  $t = Get-Content -Raw "$Out/$name.txt"; if (-not $quiet) { Say "--- doctor: $name`n$t---" }; $t
 }
 
 # Opens a file directly, so a server's own "are you sure" box can't hold it up.
@@ -67,8 +67,12 @@ function Diagnose {
 }
 trap { Say "STOPPED: $_`n$($_.ScriptStackTrace)"; Diagnose; Shot "stopped"; exit 99 }
 
+# An ARM machine imitates this app's processor and draws slowly.
+$arm = (Get-CimInstance Win32_Processor | Select-Object -First 1).Architecture -eq 12
+$pause = if ($arm) { 4000 } else { 900 }
+
 $os = Get-CimInstance Win32_OperatingSystem
-Say "$($os.Caption) $($os.Version) $env:PROCESSOR_ARCHITECTURE, admin: $(([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole('Administrators'))"
+Say "$($os.Caption) $($os.Version).$((Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion").UBR) $env:PROCESSOR_ARCHITECTURE, admin: $(([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole('Administrators'))"
 $installed = "$env:LOCALAPPDATA\Programs\CurvePaw\CurvePaw.exe"
 $start = "$([Environment]::GetFolderPath('Programs'))\CurvePaw.lnk"
 $doctorLink = "$([Environment]::GetFolderPath('Programs'))\CurvePaw Doctor.lnk"
@@ -104,7 +108,8 @@ Check "a deleted desktop shortcut stays deleted" (-not (Test-Path $desktop))
 
 Doctor "doctor-before" | Out-Null
 
-# The questions.
+# The questions. Esc closes a Start menu that a new machine opened by itself.
+[System.Windows.Forms.SendKeys]::SendWait("{ESC}"); Start-Sleep 1
 [W]::SetForegroundWindow((Window)) | Out-Null
 ClickAt 75 518
 foreach ($i in 1..4) { ClickAt 175 518 }
@@ -112,10 +117,10 @@ Shot "last-question"
 ClickAt 180 518
 Start-Sleep 2
 Shot "finish"
+if ($arm) { Start-Sleep 6; Shot "finish-later" }
 Check "questions are saved" (WaitFor 45 { (Get-Content -Raw "$data\profile.json" | ConvertFrom-Json).setup_done })
 Check "starts with Windows" ((Get-ItemProperty "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run").CurvePaw -eq "`"$installed`" --minimized")
 
-$arm = (Get-CimInstance Win32_Processor | Select-Object -First 1).Architecture -eq 12
 if (-not $arm) {
   $svc = "HKLM:\SYSTEM\CurrentControlSet\Services\rawaccel"
   Check "the driver installs from the Finish button" (WaitFor 90 { Test-Path $svc })
@@ -128,7 +133,7 @@ if (-not $arm) {
   Check "doctor asks for the restart" ($t -match "Restart your PC to finish")
   # This machine can't restart, so the driver is started by hand instead.
   Say ((sc.exe start rawaccel) -join "`n")
-  $live = WaitFor 60 { (Doctor "doctor-live") -match "Your curve is in the driver" }
+  $live = WaitFor 60 { Start-Sleep 4; (Doctor "doctor-live" -quiet) -match "Your curve is in the driver" }
   Check "the curve reaches the real driver by itself" $live
   Shot "live"
 }
