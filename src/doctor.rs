@@ -266,7 +266,7 @@ mod tests {
 
     #[test]
     fn report_has_every_finding_and_no_home_folder() {
-        let home = std::env::var("HOME").unwrap_or("/home/someone".into());
+        let home = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).unwrap();
         let text = report(&[good("fine"), bad("broken", format!("see {home}/x"), None)]);
         assert!(text.contains("OK    fine") && text.contains("FIX   broken") && !text.contains(&home));
     }
