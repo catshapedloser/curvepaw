@@ -1,5 +1,5 @@
-//! Measures pictures: how far the view turned between two of them, what was
-//! being shot at, and whether a hit marker showed. Used live and on clips.
+//! Measures pictures: how far the view turned between two of them, and whether a
+//! hit marker or a kill badge showed. Used live and on clips.
 
 /// Part of the picture that is mostly world: between the score bar on top and
 /// the hands and weapon below. Left, top, right, bottom.
@@ -296,152 +296,47 @@ fn shrink(px: &[u8], (w, h, stride, step): (usize, usize, usize, usize), to_w: u
     }
 }
 
-/// The middle of a picture, kept for a moment in case there is a shot to judge.
-#[derive(Clone, Default)]
-pub struct Middle {
-    pub w: usize,
-    pub h: usize,
-    shade: Vec<f32>,
-    /// How strongly each spot looks like an enemy outline (red, pink, yellow).
-    outline: Vec<f32>,
-}
-
-/// Width and height of the kept part, as a share of the picture.
-const MIDDLE: [f64; 2] = [0.5, 0.56];
-
-impl Middle {
-    /// From a small colour picture, four bytes a pixel, blue first.
-    pub fn read(&mut self, px: &[u8], w: usize, h: usize) {
-        let (mw, mh) = ((w as f64 * MIDDLE[0]) as usize & !1, (h as f64 * MIDDLE[1]) as usize & !1);
-        let (x0, y0) = ((w - mw) / 2, (h - mh) / 2);
-        (self.w, self.h) = (mw, mh);
-        self.shade.clear();
-        self.outline.clear();
-        for y in y0..y0 + mh {
-            for p in px[(y * w + x0) * 4..(y * w + x0 + mw) * 4].chunks_exact(4) {
-                let (b, g, r) = (f32::from(p[0]), f32::from(p[1]), f32::from(p[2]));
-                self.shade.push(0.114 * b + 0.587 * g + 0.299 * r);
-                let red = r - 1.35 * g.max(b);
-                let pink = r.min(b) - 1.5 * g;
-                let yellow = r.min(g) - 2.0 * b;
-                self.outline.push(if r > 130.0 { red.max(pink).max(yellow).max(0.0) } else { 0.0 });
-            }
-        }
+/// How much the spot low in the middle of the screen looks like a kill badge,
+/// 0 to 1, and whether it fills the spot out to the rim. Games draw these the same on the left and right, and the world
+/// behind them almost never is. `px` is a small colour picture.
+pub fn badge(px: &[u8], w: usize, h: usize) -> (f32, bool) {
+    let r = (h as f64 * 0.074) as usize;
+    let mid = (h as f64 * 0.803) as usize;
+    if r < 6 || w / 2 < r + 2 || mid + r + 2 >= h {
+        return (0.0, false);
     }
-}
-
-/// Something that was near the crosshair, in small-picture pixels from it.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Target {
-    /// From the crosshair to the part that needed to be hit. Right and down are
-    /// positive, and zero means the crosshair was on it.
-    pub off: [f64; 2],
-    pub size: [f64; 2],
-    /// 0 to 1.
-    pub sure: f64,
-}
-
-/// Looks for what was being shot at: the thing near the crosshair that moved
-/// differently from the world, or that has an enemy outline. `shift` is how far
-/// the world slid from `before` to `now`, in small-picture pixels.
-pub fn target_near(before: &Middle, now: &Middle, shift: [f64; 2]) -> Option<Target> {
-    let (w, h) = (now.w, now.h);
-    if w < 40 || h < 30 || (before.w, before.h) != (w, h) {
-        return None;
-    }
-    let (cx, cy) = (w as f64 / 2.0, h as f64 / 2.0);
-    let at = |m: &[f32], x: f64, y: f64| -> Option<f32> {
-        let (ix, iy) = (x.floor(), y.floor());
-        if ix < 0.0 || iy < 0.0 || ix as usize + 1 >= w || iy as usize + 1 >= h {
-            return None;
-        }
-        let (fx, fy) = ((x - ix) as f32, (y - iy) as f32);
-        let i = iy as usize * w + ix as usize;
-        Some((m[i] * (1.0 - fx) + m[i + 1] * fx) * (1.0 - fy) + (m[i + w] * (1.0 - fx) + m[i + w + 1] * fx) * fy)
+    let shade = |x: usize, y: usize| {
+        let p = &px[(y * w + x) * 4..][..3];
+        f32::from(p[0]) + f32::from(p[1]) + f32::from(p[2])
     };
-    let turning = shift[0].hypot(shift[1]) > 1.0;
-    let mut odd = vec![0.0f32; w * h];
-    let mut hud = vec![false; w * h];
-    for y in 1..h - 1 {
-        for x in 1..w - 1 {
-            let i = y * w + x;
-            let Some(was) = at(&before.shade, x as f64 - shift[0], y as f64 - shift[1]) else { continue };
-            // Sharp edges never line up perfectly, so they get some slack.
-            let slope = (now.shade[i + 1] - now.shade[i - 1]).abs() + (now.shade[i + w] - now.shade[i - w]).abs();
-            odd[i] = ((now.shade[i] - was).abs() - 0.45 * slope - 3.0).max(0.0);
-            // The crosshair stays put while the world turns.
-            let near = (x as f64 - cx).hypot(y as f64 - cy) < 5.0;
-            hud[i] = near && turning && (now.shade[i] - before.shade[i]).abs() < 6.0;
+    // Lines and edges only, so a plain floor doesn't count as matching.
+    let edge = |x: usize, y: usize| 4.0 * shade(x, y) - shade(x - 2, y) - shade(x + 2, y) - shade(x, y - 2) - shade(x, y + 2);
+    let (mut both, mut each) = (0.0f32, 0.0f32);
+    let (mut left, mut right) = ([0.0f32; 64], [0.0f32; 64]);
+    let r = r.min(64);
+    // Energy near the middle, halfway out, and at the rim.
+    let mut rings = [0.0f32; 3];
+    for y in mid - r..mid + r {
+        for k in 0..r {
+            (left[k], right[k]) = (edge(w / 2 - 1 - k, y), edge(w / 2 + k, y));
         }
-    }
-    // Smooth, then find the usual level of noise.
-    let blur = |m: &[f32]| {
-        let mut out = vec![0.0f32; w * h];
-        for y in 2..h - 2 {
-            for x in 2..w - 2 {
-                let mut s = 0.0;
-                for j in y - 2..=y + 2 {
-                    s += m[j * w + x - 2..=j * w + x + 2].iter().sum::<f32>();
-                }
-                out[y * w + x] = s / 25.0;
+        // Steps, ledges and menu lines run straight across and match themselves,
+        // and a scope has a line down the middle. Neither may count.
+        let level = (left[2..r].iter().sum::<f32>() + right[2..r].iter().sum::<f32>()) / (2 * (r - 2)) as f32;
+        for k in 2..r {
+            let (a, b) = (left[k] - level, right[k] - level);
+            both += a * b;
+            each += 0.5 * (a * a + b * b);
+            let far = ((k * k + y.abs_diff(mid).pow(2)) as f32).sqrt() / r as f32;
+            if far < 1.0 {
+                rings[(far * 3.0) as usize] += 0.5 * (a * a + b * b);
             }
         }
-        out
-    };
-    let moving = blur(&odd);
-    let edged = blur(&now.outline);
-    let usual = |m: &[f32]| m.iter().sum::<f32>() / m.len() as f32;
-    let (need_move, need_edge) = ((usual(&moving) * 4.0).max(5.0), (usual(&edged) * 4.0).max(9.0));
-    let hot = |i: usize| !hud[i] && (moving[i] > need_move || edged[i] > need_edge);
-
-    let mut seen = vec![false; w * h];
-    let mut best: Option<(f64, Target)> = None;
-    let mut todo = vec![];
-    for start in 0..w * h {
-        if seen[start] || !hot(start) {
-            continue;
-        }
-        seen[start] = true;
-        todo.push(start);
-        let (mut x0, mut x1, mut y0, mut y1) = (w, 0, h, 0);
-        let (mut area, mut by_move, mut by_edge) = (0usize, 0usize, 0usize);
-        while let Some(i) = todo.pop() {
-            let (x, y) = (i % w, i / w);
-            (x0, x1, y0, y1) = (x0.min(x), x1.max(x), y0.min(y), y1.max(y));
-            area += 1;
-            by_move += usize::from(moving[i] > need_move);
-            by_edge += usize::from(edged[i] > need_edge);
-            for n in [i.wrapping_sub(1), i + 1, i.wrapping_sub(w), i + w] {
-                if n < w * h && (n % w).abs_diff(x) <= 1 && !seen[n] && hot(n) {
-                    seen[n] = true;
-                    todo.push(n);
-                }
-            }
-        }
-        // The blur adds two pixels on every side.
-        let (bx0, bx1) = (x0 as f64 + 2.0, (x1 as f64 - 1.0).max(x0 as f64 + 3.0));
-        let (by0, by1) = (y0 as f64 + 2.0, (y1 as f64 - 1.0).max(y0 as f64 + 3.0));
-        let (bw, bh) = (bx1 - bx0, by1 - by0);
-        // Too small is a spark, too big is the world, very wide is the weapon or
-        // a health bar.
-        if area < 30 || bw > w as f64 * 0.45 || bh > h as f64 * 0.8 || bw > bh * 2.5 {
-            continue;
-        }
-        let out = |lo: f64, hi: f64, c: f64| if c < lo { lo - c } else if c > hi { hi - c } else { 0.0 };
-        let off = [out(bx0, bx1, cx), out(by0, by1, cy)];
-        let far = off[0].hypot(off[1]);
-        if far > w as f64 * 0.2 {
-            continue;
-        }
-        let (moved, edge) = (by_move * 3 > area, by_edge * 8 > area);
-        let shape: f64 = if bh > bw * 1.1 { 0.1 } else { 0.0 };
-        let sure = shape + if moved && edge { 0.85 } else if moved { 0.55 } else { 0.35 };
-        let cost = far + (1.0 - sure) * 12.0;
-        if best.as_ref().is_none_or(|b| cost < b.0) {
-            best = Some((cost, Target { off, size: [bw, bh], sure }));
-        }
     }
-    best.map(|b| b.1)
+    let cells = (2 * r * (r - 2)) as f32;
+    // A badge fills its whole spot. A small icon or a lone edge doesn't.
+    let full = rings.iter().all(|e| *e > each * 0.04);
+    if (each / cells).sqrt() < 35.0 { (0.0, false) } else { ((both / each).max(0.0), full) }
 }
 
 /// True when an X-shaped hit marker appeared in the middle of the screen.
@@ -494,17 +389,11 @@ mod tests {
         v.clamp(0.0, 255.0)
     }
 
-    fn scene(w: usize, h: usize, slide: f64, figure: Option<(f64, f64, bool)>) -> Vec<u8> {
+    fn scene(w: usize, h: usize, slide: f64) -> Vec<u8> {
         let mut px = vec![255u8; w * h * 4];
         for y in 0..h {
             for x in 0..w {
                 let mut c = [wall(x as f64 - slide, y as f64) as u8; 3];
-                if let Some((fx, fy, outlined)) = figure {
-                    let (dx, dy) = ((x as f64 - fx).abs(), (y as f64 - fy).abs());
-                    if dx < 7.0 && dy < 17.0 {
-                        c = if outlined && (dx > 5.0 || dy > 15.0) { [40, 30, 240] } else { [45, 60, 50] };
-                    }
-                }
                 // A crosshair, always in the middle.
                 let (dx, dy) = (x.abs_diff(w / 2), y.abs_diff(h / 2));
                 if (dx == 0 && dy < 3) || (dy == 0 && dx < 3) {
@@ -521,7 +410,7 @@ mod tests {
         for (w, h) in [(256, 128), (128, 64)] {
             let mut m = Matcher::new(w, h);
             for slide in [0.0, 5.0, 23.0, 63.0, 60.0] {
-                let px = scene(480, 270, slide, None);
+                let px = scene(480, 270, slide);
                 let seen = m.push(&px, 480, 270, 480 * 4, 4);
                 if slide == 0.0 {
                     assert!(matches!(seen, Seen::First));
@@ -539,7 +428,7 @@ mod tests {
     #[test]
     #[ignore]
     fn cost() {
-        let pics: Vec<_> = (0..8).map(|i| scene(480, 270, f64::from(i) * 7.0, Some((250.0, 130.0, true)))).collect();
+        let pics: Vec<_> = (0..8).map(|i| scene(480, 270, f64::from(i) * 7.0)).collect();
         for (w, h) in [(128, 64), (256, 128)] {
             let mut m = Matcher::new(w, h);
             let t = std::time::Instant::now();
@@ -548,51 +437,37 @@ mod tests {
             }
             println!("{w}x{h}: {:.3} ms a picture", t.elapsed().as_secs_f64() / 2.0);
         }
-        let mut mid = [Middle::default(), Middle::default()];
         let t = std::time::Instant::now();
-        for _ in 0..200 {
-            mid[0].read(&pics[0], 480, 270);
+        for i in 0..2000 {
+            std::hint::black_box(badge(&pics[i % 8], 480, 270));
         }
-        println!("keeping the middle: {:.3} ms", t.elapsed().as_secs_f64() * 5.0);
-        mid[1].read(&pics[1], 480, 270);
-        let t = std::time::Instant::now();
-        for _ in 0..200 {
-            std::hint::black_box(target_near(&mid[0], &mid[1], [7.0, 0.0]));
-        }
-        println!("judging a shot: {:.3} ms", t.elapsed().as_secs_f64() * 5.0);
+        println!("looking for a badge: {:.3} ms", t.elapsed().as_secs_f64() / 2.0);
     }
 
     #[test]
-    fn a_missed_figure_is_found_and_measured() {
+    fn only_a_full_badge_counts_as_a_kill() {
         let (w, h) = (480, 270);
-        let read = |px: &[u8]| {
-            let mut m = Middle::default();
-            m.read(px, w, h);
-            m
-        };
-        for outlined in [false, true] {
-            for (miss, slide) in [(22.0, 0.0), (-30.0, 6.0), (0.0, 4.0)] {
-                let (cx, cy) = (240.0 + miss, 135.0);
-                // It walks 5 pixels sideways while the view turns by `slide`.
-                let a = read(&scene(w, h, 0.0, Some((cx - 5.0 - slide, cy, outlined))));
-                let b = read(&scene(w, h, slide, Some((cx, cy, outlined))));
-                let t = target_near(&a, &b, [slide, 0.0]).unwrap_or_else(|| panic!("missed it: {outlined} {miss}"));
-                let edge = if miss == 0.0 { 0.0 } else { miss - 7.0 * f64::signum(miss) };
-                assert!((t.off[0] - edge).abs() < 6.0 && t.off[1].abs() < 1.0, "{outlined} {miss}: {t:?}");
-                assert!(t.sure > if outlined { 0.8 } else { 0.5 }, "{t:?}");
+        let draw = |f: &dyn Fn(f64, f64) -> bool| {
+            let mut px = scene(w, h, 13.0);
+            for y in 0..h {
+                for x in 0..w {
+                    if f(x as f64 - 239.5, y as f64 - 216.8) {
+                        px[(y * w + x) * 4..][..3].fill(245);
+                    }
+                }
             }
-        }
-    }
-
-    #[test]
-    fn an_empty_wall_has_no_target() {
-        let (w, h) = (480, 270);
-        for slide in [0.0, 3.0, 11.0, 25.0] {
-            let (mut a, mut b) = (Middle::default(), Middle::default());
-            a.read(&scene(w, h, 0.0, None), w, h);
-            b.read(&scene(w, h, slide, None), w, h);
-            assert_eq!(target_near(&a, &b, [slide, 0.0]), None, "{slide}");
-        }
+            badge(&px, w, h)
+        };
+        let ring = |x: f64, y: f64| (x.hypot(y) - 17.0).abs() < 1.2;
+        let gem = |x: f64, y: f64| (x.abs() + y.abs() - 9.0).abs() < 1.5 || x.hypot(y) < 2.5;
+        let (score, full) = draw(&|x, y| ring(x, y) || gem(x, y));
+        assert!(score > 0.5 && full, "{score}");
+        // The wall alone, stairs, a scope, and a small icon.
+        assert!(draw(&|_, _| false).0 < 0.4);
+        assert!(draw(&|_, y| y.rem_euclid(9.0) < 2.0).0 < 0.5);
+        assert!(draw(&|x, y| x.abs() < 1.0 || y.abs() < 1.0).0 < 0.5);
+        let (score, full) = draw(&|x, y| x.abs() < 3.0 && y.abs() < 4.0);
+        assert!(score < 0.5 || !full, "{score}");
     }
 
     #[test]

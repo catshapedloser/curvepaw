@@ -1,19 +1,82 @@
 //! Watches the game the way a coach beside you would: how far the view turns
-//! for each bit of mouse movement, whether a shot landed, and how far off a miss
-//! was. It looks for hits and targets only after you have fired, shows nothing on screen, never moves
-//! the mouse, and drops every picture within a second.
+//! for each bit of mouse movement, and whether a shot landed. It goes by what
+//! the game itself says, a hit marker or a kill badge, and never guesses from
+//! what else is on screen. It shows nothing, never moves the mouse, and drops
+//! every picture within a second.
 
 use crate::learn::{V2, len};
-use crate::sight::{Matcher, Middle, Seen, hit_marker, target_near};
+use crate::sight::{Matcher, Seen, badge, hit_marker};
 use std::collections::VecDeque;
 
 pub const CENTRE: usize = 96;
 /// How long screens can trail the mouse, in 8 ms steps.
 const LAGS: usize = 16;
 const LAG_STEP: f64 = 8.0;
-const KEEP_MS: f64 = 700.0;
+const KEEP_MS: f64 = 900.0;
 /// How long after a shot a hit marker may show up.
 const MARKER_MS: f64 = 280.0;
+/// How long after a shot the badge for a kill may show up, and how much longer
+/// it takes to be sure of one.
+const KILL_MS: f64 = 400.0;
+const SURE_MS: f64 = 260.0;
+
+/// Notices kills from the badge some games show low in the middle, such as
+/// Valorant's. One badge often covers the next kill too. The picture in it then
+/// starts again, which shows as a short dip about 170 ms in.
+#[derive(Default)]
+struct Badge {
+    recent: VecDeque<(f64, f32, bool)>,
+    on: bool,
+    steady_since: Option<f64>,
+    dipped: Option<f64>,
+    low: f32,
+}
+
+impl Badge {
+    /// Takes the newest score and says when a kill happened, once it is sure.
+    fn push(&mut self, t: f64, (score, full): (f32, bool)) -> Option<f64> {
+        self.recent.push_back((t, score, full));
+        while self.recent.front().is_some_and(|p| p.0 < t - SURE_MS) {
+            self.recent.pop_front();
+        }
+        if !self.on {
+            // Two good pictures in a row to start, and it has to stay.
+            let (first, next) = (self.recent.front()?, self.recent.get(1)?);
+            let enough = self.recent.len() >= 5 && t - first.0 > SURE_MS - 60.0;
+            let stays = self.recent.iter().filter(|p| p.1 > 0.35).count() * 5 >= self.recent.len() * 4;
+            // It opens from the middle, so it only has to fill out later.
+            let full = self.recent.iter().filter(|p| p.2).count() * 5 >= self.recent.len() * 2;
+            if full && enough && first.1 >= 0.5 && next.1 >= 0.5 && stays && score > 0.35 {
+                (self.on, self.steady_since, self.dipped) = (true, None, None);
+                return Some(first.0);
+            }
+            return None;
+        }
+        // Gone, or faded into something that happens to look a little alike.
+        let newest = self.recent.iter().rev().take(12).map(|p| p.1).sum::<f32>() / self.recent.len().min(12) as f32;
+        if newest < 0.45 || self.recent.iter().rev().take(4).all(|p| p.1 < 0.3) {
+            self.on = false;
+            self.recent.clear();
+            return None;
+        }
+        if let Some(d) = self.dipped {
+            self.low = self.low.min(score);
+            if t - d > 250.0 || self.low < 0.15 {
+                (self.dipped, self.steady_since) = (None, None);
+            } else if score > 0.75 {
+                (self.dipped, self.steady_since) = (None, None);
+                return Some(d - 170.0);
+            }
+        } else if score > 0.72 {
+            self.steady_since.get_or_insert(t);
+        } else if self.steady_since.is_some_and(|s| t - s > 350.0) {
+            (self.dipped, self.low) = (Some(t), score);
+        } else {
+            self.steady_since = None;
+        }
+        None
+    }
+}
 
 /// Mouse movement against view movement, at one guess of the screen's delay.
 #[derive(Clone, Copy, Default)]
@@ -66,18 +129,13 @@ pub struct Verdict {
     pub t: f64,
     /// `None` when it couldn't be told.
     pub hit: Option<bool>,
-    /// Mouse counts from where the shot went to where it should have gone.
-    pub off: Option<V2>,
     pub sure: f64,
 }
 
 #[derive(Default)]
 struct Picture {
     t: f64,
-    middle: Middle,
     centre: Vec<u8>,
-    /// How far the world slid since the picture before, in small-picture pixels.
-    slid: Option<V2>,
 }
 
 pub struct Watcher {
@@ -96,7 +154,14 @@ pub struct Watcher {
     spare: Vec<Picture>,
     last_t: Option<f64>,
     shots: VecDeque<f64>,
+    /// Shots already judged, in case a kill has to go to the last one fired.
+    fired: VecDeque<f64>,
+    badge: Badge,
+    kills: VecDeque<f64>,
+    judged: u32,
     markers: u32,
+    /// Kills that came without a hit marker.
+    unmarked: u32,
     view: View,
 }
 
@@ -115,7 +180,12 @@ impl Default for Watcher {
             spare: vec![],
             last_t: None,
             shots: VecDeque::new(),
+            fired: VecDeque::new(),
+            badge: Badge::default(),
+            kills: VecDeque::new(),
+            judged: 0,
             markers: 0,
+            unmarked: 0,
             view: View::default(),
         }
     }
@@ -126,9 +196,16 @@ impl Watcher {
         self.view
     }
 
-    /// This game shows hit markers, so no marker means a miss.
+    /// When kills showed on screen, newest last.
+    pub fn kills(&self) -> &VecDeque<f64> {
+        &self.kills
+    }
+
+    /// This game shows hit markers, so no marker means a miss. A few odd
+    /// sparks over a long evening don't make it one, and neither does a game
+    /// where kills come without a marker.
     pub fn marks_hits(&self) -> bool {
-        self.markers >= 4
+        self.markers >= 4 && self.markers * 8 >= self.judged && self.unmarked * 3 < self.markers
     }
 
     pub fn mouse(&mut self, t: f64, by: V2) {
@@ -141,6 +218,10 @@ impl Watcher {
 
     pub fn shot(&mut self, t: f64) {
         self.shots.push_back(t);
+        self.fired.push_back(t);
+        while self.fired.front().is_some_and(|p| *p < t - 2000.0) {
+            self.fired.pop_front();
+        }
     }
 
     /// Total mouse movement up to a moment.
@@ -163,9 +244,14 @@ impl Watcher {
             self.compare(l, t, [-s[0] / w as f64, -s[1] / w as f64]);
         }
         self.last_t = Some(t);
+        if let Some(k) = self.badge.push(t, badge(small, w, h)) {
+            self.kills.push_back(k);
+            if self.kills.len() > 8 {
+                self.kills.pop_front();
+            }
+        }
         let mut p = self.spare.pop().unwrap_or_default();
-        (p.t, p.slid) = (t, slid);
-        p.middle.read(small, w, h);
+        p.t = t;
         p.centre.clear();
         p.centre.extend_from_slice(centre);
         self.pics.push_back(p);
@@ -174,11 +260,11 @@ impl Watcher {
         }
         let mut out = vec![];
         while let Some(shot) = self.shots.front().copied() {
-            if t < shot + self.view.delay + MARKER_MS {
+            if t < shot + self.view.delay + KILL_MS + SURE_MS {
                 break;
             }
             self.shots.pop_front();
-            out.push(self.judge(shot, w));
+            out.push(self.judge(shot));
         }
         out
     }
@@ -235,8 +321,16 @@ impl Watcher {
         self.view.per_count = self.usual;
     }
 
-    fn judge(&mut self, shot: f64, w: usize) -> Verdict {
-        let nothing = Verdict { t: shot, hit: None, off: None, sure: 0.0 };
+    /// Whether a kill followed, and no later shot is a better match for it.
+    fn killed(&self, shot: f64) -> bool {
+        let from = shot + self.view.delay;
+        self.kills.iter().any(|k| {
+            (from + 5.0..from + KILL_MS).contains(k) && !self.fired.iter().any(|f| *f > shot && f + self.view.delay + 5.0 < *k)
+        })
+    }
+
+    fn judge(&mut self, shot: f64) -> Verdict {
+        let nothing = Verdict { t: shot, hit: None, sure: 0.0 };
         // The picture that shows the moment of the shot.
         let on_screen = shot + self.view.delay;
         let Some(i) = self.pics.iter().position(|p| p.t >= on_screen - 4.0) else { return nothing };
@@ -248,34 +342,21 @@ impl Watcher {
                 && self.pics[i].centre.len() == p.centre.len()
                 && hit_marker(&self.pics[i].centre, &p.centre, CENTRE)
         });
-        if marked {
-            self.markers += 1;
-            return Verdict { t: shot, hit: Some(true), off: Some([0.0; 2]), sure: 0.95 };
+        let killed = self.killed(shot);
+        self.judged += 1;
+        if self.judged > 400 {
+            // What this game did lately counts most.
+            (self.judged, self.markers, self.unmarked) = (self.judged / 2, self.markers / 2, self.unmarked / 2);
         }
-        let missed = self.marks_hits();
-        // Far enough apart for someone to have moved, close enough to line up.
-        let Some(j) = (0..i).rev().find(|j| self.pics[i].t - self.pics[*j].t > 38.0) else { return nothing };
-        let slid = self.pics.range(j + 1..=i).try_fold([0.0; 2], |s, p| p.slid.map(|d| [s[0] + d[0], s[1] + d[1]]));
-        let target = slid.and_then(|s| target_near(&self.pics[j].middle, &self.pics[i].middle, s));
-        let scale = self.fast[(self.view.delay / LAG_STEP) as usize].size();
-        match target {
-            Some(t) if t.sure >= 0.5 && scale > 0.0 => {
-                let on = t.off == [0.0; 2];
-                // On target but no marker: too close to call.
-                if on && !missed {
-                    return Verdict { sure: t.sure * 0.5, ..nothing };
-                }
-                let counts = |px: f64| px / w as f64 / scale;
-                Verdict {
-                    t: shot,
-                    hit: Some(false),
-                    off: (!on).then(|| [counts(t.off[0]), counts(t.off[1])]),
-                    sure: if missed { (t.sure + 0.2).min(0.95) } else { t.sure },
-                }
-            }
-            _ if missed => Verdict { hit: Some(false), sure: 0.7, ..nothing },
-            _ => nothing,
+        self.markers += u32::from(marked);
+        self.unmarked += u32::from(killed && !marked);
+        if killed || (marked && self.marks_hits()) {
+            return Verdict { t: shot, hit: Some(true), sure: 0.95 };
         }
+        if !marked && self.marks_hits() {
+            return Verdict { t: shot, hit: Some(false), sure: 0.8 };
+        }
+        nothing
     }
 }
 
@@ -407,6 +488,7 @@ pub(crate) mod tests {
         pub view: V2,
         pub enemy: Option<V2>,
         pub marker: bool,
+        pub badge: bool,
     }
 
     fn speck(x: i64, y: i64, k: i64) -> f64 {
@@ -444,6 +526,10 @@ pub(crate) mod tests {
                     if x > w * 62 / 100 && y > h * 70 / 100 {
                         c = [70, 70, 75];
                     }
+                    let (bx, by) = (x as f64 - w as f64 / 2.0 + 0.5, y as f64 - h as f64 * 0.803);
+                    if self.badge && ((bx.hypot(by) - 17.0).abs() < 1.2 || (bx.abs() + by.abs() - 9.0).abs() < 1.5) {
+                        c = [245; 3];
+                    }
                     if x.abs_diff(w / 2) + y.abs_diff(h / 2) < 2 {
                         c = [0, 255, 0];
                     }
@@ -467,7 +553,7 @@ pub(crate) mod tests {
 
     /// Plays for a while: sweeps the view about and returns the watcher.
     fn play(scale: f64, delay: f64, follow: bool) -> (Watcher, FakeGame, f64) {
-        let mut g = FakeGame { w: 480, h: 270, view: [0.0; 2], enemy: None, marker: false };
+        let mut g = FakeGame { w: 480, h: 270, view: [0.0; 2], enemy: None, marker: false, badge: false };
         let mut w = Watcher::default();
         let mut moves: Vec<(f64, V2)> = vec![];
         let mut at: V2 = [0.0; 2];
@@ -507,42 +593,74 @@ pub(crate) mod tests {
         assert_ne!(w.view().following, Some(true), "{:?}", w.view());
     }
 
-    /// Fires at someone `miss` pixels from the crosshair.
-    fn fire(w: &mut Watcher, g: &mut FakeGame, t: &mut f64, miss: f64, marker: bool) -> Verdict {
-        let mut e = [g.view[0] + 240.0 + miss - 8.0, g.view[1] + 135.0];
+    /// Fires at someone and shows what the game would.
+    fn fire(w: &mut Watcher, g: &mut FakeGame, t: &mut f64, marker: bool, kill: bool) -> Verdict {
+        let mut e = [g.view[0] + 232.0, g.view[1] + 135.0];
         let mut got = None;
         let shot = *t + 5.0 * 16.0 - w.view().delay;
-        for f in 0..30 {
+        for f in 0..70 {
             *t += 16.0;
             e[0] += if f < 5 { 1.6 } else { 0.0 };
             g.enemy = Some(e);
             g.marker = marker && (7..13).contains(&f);
+            g.badge = kill && (9..50).contains(&f);
             if f == 4 {
                 w.shot(shot);
             }
             let (px, mid) = g.draw();
             got = got.or(w.picture(*t, &px, g.w, g.h, &mid).pop());
         }
-        g.enemy = None;
-        g.marker = false;
+        (g.enemy, g.marker, g.badge) = (None, false, false);
         got.expect("every shot gets an answer")
     }
 
     #[test]
-    fn shots_are_judged_as_hit_or_missed_and_by_how_much() {
+    fn no_marker_is_a_miss_only_where_hits_are_marked() {
         let (mut w, mut g, mut t) = play(0.2, 24.0, true);
-        // Someone beside the crosshair: a miss, with the distance in counts.
-        let v = fire(&mut w, &mut g, &mut t, 25.0, false);
-        assert_eq!(v.hit, Some(false));
-        let off = v.off.expect("the gap should be measured");
-        assert!((off[0] * 0.2 - 18.0).abs() < 6.0 && off[1].abs() * 0.2 < 2.0, "{off:?}");
-        // Right on someone, no marker, in a game not known to show them.
-        assert_eq!(fire(&mut w, &mut g, &mut t, 0.0, false).hit, None);
+        assert_eq!(fire(&mut w, &mut g, &mut t, false, false).hit, None);
         for _ in 0..4 {
-            assert_eq!(fire(&mut w, &mut g, &mut t, 0.0, true).hit, Some(true));
+            fire(&mut w, &mut g, &mut t, true, false);
         }
-        // Now that this game is known to mark hits, no marker is a miss.
         assert!(w.marks_hits());
-        assert_eq!(fire(&mut w, &mut g, &mut t, 0.0, false).hit, Some(false));
+        assert_eq!(fire(&mut w, &mut g, &mut t, true, false).hit, Some(true));
+        assert_eq!(fire(&mut w, &mut g, &mut t, false, false).hit, Some(false));
+    }
+
+    #[test]
+    fn a_kill_badge_is_a_hit_and_its_absence_says_nothing() {
+        let (mut w, mut g, mut t) = play(0.2, 24.0, true);
+        for _ in 0..3 {
+            assert_eq!(fire(&mut w, &mut g, &mut t, false, true).hit, Some(true));
+            assert_eq!(fire(&mut w, &mut g, &mut t, false, false).hit, None);
+        }
+        // A few odd sparks that look like markers don't turn the rest to misses.
+        for _ in 0..4 {
+            fire(&mut w, &mut g, &mut t, true, false);
+            fire(&mut w, &mut g, &mut t, false, true);
+            fire(&mut w, &mut g, &mut t, false, true);
+        }
+        assert!(!w.marks_hits());
+        assert_eq!(fire(&mut w, &mut g, &mut t, false, false).hit, None);
+    }
+
+    #[test]
+    fn a_kill_goes_to_the_last_shot_before_it() {
+        let (mut w, mut g, mut t) = play(0.2, 24.0, true);
+        let (d, start) = (w.view().delay, t);
+        let (a, b) = (start + 64.0 - d, start + 208.0 - d);
+        let mut got = vec![];
+        for f in 0..75 {
+            t += 16.0;
+            if f == 3 {
+                w.shot(a);
+            }
+            if f == 12 {
+                w.shot(b);
+            }
+            g.badge = (17..60).contains(&f);
+            let (px, mid) = g.draw();
+            got.extend(w.picture(t, &px, g.w, g.h, &mid));
+        }
+        assert_eq!(got.iter().map(|v| (v.t, v.hit)).collect::<Vec<_>>(), [(a, None), (b, Some(true))]);
     }
 }

@@ -416,7 +416,7 @@ impl Stroke {
     }
 }
 
-fn total(chain: &[Stroke]) -> V2 {
+pub fn total(chain: &[Stroke]) -> V2 {
     chain.iter().fold([0.0; 2], |t, s| [t[0] + s.out[0], t[1] + s.out[1]])
 }
 
@@ -439,12 +439,11 @@ pub fn judge_chain(chain: &[Stroke], dpi: f64, out: &mut Vec<Evidence>) {
     out.extend(first.judge(total(chain), Source::Game, dpi).filter(|e| (0.6..=1.6).contains(&e.landed)));
 }
 
-/// Judges the first move of a shot whose outcome was seen. `off` is how far the
-/// shot still was from where it needed to be.
-pub fn judge_seen(chain: &[Stroke], off: V2, sure: f64, dpi: f64) -> Option<Evidence> {
+/// Judges the first move of a shot that was seen to land, so where the hand
+/// ended up is known to be right.
+pub fn judge_seen(chain: &[Stroke], sure: f64, dpi: f64) -> Option<Evidence> {
     let first = chain.first()?;
-    let end = total(chain);
-    let mut e = first.judge([end[0] + off[0], end[1] + off[1]], Source::Game, dpi)?;
+    let mut e = first.judge(total(chain), Source::Game, dpi)?;
     e.seen = true;
     e.trust = sure.clamp(0.0, 1.0) as f32;
     Some(e)

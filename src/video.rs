@@ -57,6 +57,48 @@ pub struct Turn {
 
 /// Follows the view through a clip. `progress` runs from 0 to 1000.
 pub fn turns(path: &Path, fov: f64, progress: &AtomicU32, stop: &AtomicBool) -> Result<Vec<Turn>, String> {
+    let mut eyes = Matcher::new(256, 128);
+    let mut out: Vec<Turn> = vec![];
+    let mut same: Vec<f64> = vec![];
+    let focal = 0.5 / (fov.clamp(40.0, 150.0) / 2.0).to_radians().tan();
+    pictures(path, (0.0, LONGEST_SECONDS), progress, stop, |pic, t_ms| {
+        let (w, h) = pic.dimensions();
+        if w < 320 || h < 180 {
+            return;
+        }
+        match eyes.push(pic.y(), w, h, pic.strides().0, 1) {
+            // One repeat is a low frame rate. Several in a row is standing still.
+            Seen::Repeat => {
+                same.push(t_ms);
+                if same.len() >= 2 {
+                    out.extend(same.drain(..).map(|t_ms| Turn { t_ms, by: Some([0.0; 2]) }));
+                }
+            }
+            Seen::First | Seen::Blank => {
+                same.clear();
+                out.push(Turn { t_ms, by: None });
+            }
+            Seen::Moved(s) => {
+                same.clear();
+                // The world slides opposite to the turn.
+                let yaw = -(s.x / focal).atan().to_degrees();
+                let pitch = -(s.y * h as f64 / w as f64 / focal).atan().to_degrees();
+                out.push(Turn { t_ms, by: (s.clear > 0.05).then_some([yaw, pitch]) });
+            }
+        }
+    })?;
+    Ok(out)
+}
+
+/// Hands over every picture in part of a clip, with its time in milliseconds.
+/// `part` is the start and end in seconds.
+pub fn pictures(
+    path: &Path,
+    part: (f64, f64),
+    progress: &AtomicU32,
+    stop: &AtomicBool,
+    mut each: impl FnMut(&DecodedYUV<'_>, f64),
+) -> Result<(), String> {
     let mut file = std::fs::File::open(path).map_err(|e| format!("Couldn't open that clip: {e}"))?;
     let size = file.metadata().map_err(|e| e.to_string())?.len();
     let mp4 = re_mp4::Mp4::read(&mut file, size)
@@ -79,48 +121,25 @@ pub fn turns(path: &Path, fov: f64, progress: &AtomicU32, stop: &AtomicBool) -> 
     }
 
     let mut decoder = Decoder::new().map_err(|e| e.to_string())?;
-    let mut eyes = Matcher::new(256, 128);
     // Pictures come out in viewing order, so hand out times in that order.
     let mut times = BTreeMap::new();
-    let mut out: Vec<Turn> = vec![];
-    let mut same: Vec<f64> = vec![];
-    let focal = 0.5 / (fov.clamp(40.0, 150.0) / 2.0).to_radians().tan();
     let mut see = |pic: &DecodedYUV<'_>, times: &mut BTreeMap<i64, f64>| {
-        let Some((_, t_ms)) = times.pop_first() else { return };
-        let (w, h) = pic.dimensions();
-        if w < 320 || h < 180 {
-            return;
-        }
-        match eyes.push(pic.y(), w, h, pic.strides().0, 1) {
-            // One repeat is a low frame rate. Several in a row is standing still.
-            Seen::Repeat => {
-                same.push(t_ms);
-                if same.len() >= 2 {
-                    out.extend(same.drain(..).map(|t_ms| Turn { t_ms, by: Some([0.0; 2]) }));
-                    same.clear();
-                }
-            }
-            Seen::First | Seen::Blank => {
-                same.clear();
-                out.push(Turn { t_ms, by: None });
-            }
-            Seen::Moved(s) => {
-                same.clear();
-                // The world slides opposite to the turn.
-                let yaw = -(s.x / focal).atan().to_degrees();
-                let pitch = -(s.y * h as f64 / w as f64 / focal).atan().to_degrees();
-                out.push(Turn { t_ms, by: (s.clear > 0.05).then_some([yaw, pitch]) });
-            }
+        if let Some((_, t_ms)) = times.pop_first()
+            && t_ms >= part.0 * 1000.0
+        {
+            each(pic, t_ms);
         }
     };
+    // Decoding can only begin at a whole picture.
+    let start = track.samples.iter().rposition(|s| s.is_sync && s.decode_timestamp as f64 / s.timescale.max(1) as f64 <= part.0).unwrap_or(0);
     let total = track.samples.len().max(1);
     let (mut packet, mut raw, mut bad) = (vec![], vec![], 0);
-    for (i, s) in track.samples.iter().enumerate() {
+    for (i, s) in track.samples.iter().enumerate().skip(start) {
         if stop.load(Relaxed) {
             return Err("Stopped.".into());
         }
         let secs = |v: i64| v as f64 / s.timescale.max(1) as f64;
-        if secs(s.decode_timestamp) > LONGEST_SECONDS {
+        if secs(s.decode_timestamp) > part.1 {
             break;
         }
         if s.size > 64 << 20 || s.offset.saturating_add(s.size) > size {
@@ -161,7 +180,7 @@ pub fn turns(path: &Path, fov: f64, progress: &AtomicU32, stop: &AtomicBool) -> 
     for pic in decoder.flush_remaining().unwrap_or_default() {
         see(&pic, &mut times);
     }
-    Ok(out)
+    Ok(())
 }
 
 /// Hand speed that gives `out` dots per millisecond on a curve.

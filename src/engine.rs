@@ -4,7 +4,7 @@
 
 use crate::curve::Curve;
 use crate::driver::{self, Problem};
-use crate::learn::{Evidence, Source, Splitter, Stroke, V2, judge_chain, judge_seen, len};
+use crate::learn::{Evidence, Source, Splitter, Stroke, V2, judge_chain, judge_seen, len, total};
 use crate::rewards::Grade;
 use crate::skills::usual_ms;
 use crate::tuner::{Change, Freedom, Game, Mode, Profile};
@@ -86,12 +86,17 @@ pub struct Engine {
     clicks: Vec<f64>,
     /// Shots waiting for the screen to show how they went.
     waiting: VecDeque<(f64, Vec<Stroke>)>,
-    /// A shot seen to miss. The next one continues it.
-    missed: Option<(f64, Vec<Stroke>)>,
+    /// The last shot that didn't land as far as anyone could tell, and whether
+    /// it is known to have missed. The next one may show what it needed.
+    missed: Option<(f64, Vec<Stroke>, bool)>,
     matches: u32,
 }
 
 pub type Shared = Arc<Mutex<Engine>>;
+
+/// Turning at least this far sideways between two shots means the first was
+/// off. Someone across a room is about this wide.
+const SHIFT_DEGREES: f64 = 1.0;
 
 /// Takes the lock even if another thread crashed while holding it.
 pub fn lock(e: &Shared) -> MutexGuard<'_, Engine> {
@@ -309,7 +314,9 @@ impl Engine {
         self.view = View::default();
         self.trail.clear();
         self.clicks.clear();
-        self.missed = None;
+        if let Some((_, chain, false)) = self.missed.take() {
+            self.judge_blind(&chain);
+        }
         for (_, chain) in std::mem::take(&mut self.waiting) {
             self.judge_blind(&chain);
         }
@@ -328,6 +335,13 @@ impl Engine {
             if let Some((_, chain)) = self.waiting.pop_front() {
                 self.judge_blind(&chain);
             }
+        }
+        // Nothing came after it, so it stands alone.
+        let old = self.now_ms() - 2500.0;
+        if let Some((_, chain, known)) = self.missed.take_if(|m| m.0 < old)
+            && !known
+        {
+            self.judge_blind(&chain);
         }
         self.check_sensitivity();
     }
@@ -348,25 +362,34 @@ impl Engine {
             self.missed = None;
             return;
         }
-        if let Some((t, before)) = self.missed.take()
-            && chain.first().is_some_and(|s| s.at - t < 600.0)
-            && before.len() + chain.len() <= 8
-        {
-            // A miss and then a fix: the first move needed to reach all the way.
-            chain = before.into_iter().chain(chain).collect();
+        let mut sure = v.sure;
+        if let Some((t, before, known)) = self.missed.take() {
+            let follows = chain.first().is_some_and(|s| s.at - t < 600.0) && before.len() + chain.len() <= 8;
+            let fix = total(&chain).map(|c| c.abs() * self.profile.prefs.degrees_per_count());
+            if follows && known {
+                // A miss and then a fix: the first move needed to reach all the way.
+                chain = before.into_iter().chain(chain).collect();
+            } else if follows && v.hit == Some(true) && fix[0] >= SHIFT_DEGREES && fix[0] > fix[1] {
+                // It took a step sideways to land the next one, so this one was
+                // off by that much. Up and down doesn't count, because pulling
+                // against recoil looks the same. They may have moved too.
+                self.profile.saw_shot(false);
+                sure *= 0.65;
+                chain = before.into_iter().chain(chain).collect();
+            } else if !known {
+                self.judge_blind(&before);
+            }
         }
         if chain.is_empty() {
             return;
         }
-        let dpi = self.profile.prefs.dpi;
-        match (v.hit, v.off) {
-            (Some(_), Some(off)) => {
+        match v.hit {
+            Some(true) => {
                 self.profile.observe_shot(&chain, Source::Game);
-                let e = judge_seen(&chain, off, v.sure, dpi);
+                let e = judge_seen(&chain, sure, self.profile.prefs.dpi);
                 self.keep(e.into_iter().collect());
             }
-            (Some(false), None) => self.missed = Some((v.t, chain)),
-            _ => self.judge_blind(&chain),
+            hit => self.missed = Some((v.t, chain, hit.is_some())),
         }
     }
 
@@ -1011,18 +1034,25 @@ mod tests {
     }
 
     #[test]
-    fn a_seen_miss_teaches_how_far_off_it_was() {
-        let mut e = watched();
-        let (mut t, view) = (0.0, e.view);
-        // One move of 400 that needed to go 500: blind, that says nothing.
-        flick(&mut e, &mut t, 400.0);
-        let at = shoot(&mut e, &mut t);
-        assert_eq!(e.profile.memory.len(), 0);
-        e.on_look(view, vec![Verdict { t: at, hit: Some(false), off: Some([100.0, 0.0]), sure: 0.9 }]);
-        let got = e.profile.memory.items();
-        assert_eq!(got.len(), 1);
-        assert!(got[0].seen && (got[0].landed - 0.8).abs() < 0.04, "{}", got[0].landed);
-        assert_eq!(e.profile.rewards.game_misses, 1);
+    fn a_kill_shows_how_far_off_the_shot_before_it_was() {
+        for (step, misses) in [(80.0, 1), (6.0, 0)] {
+            let mut e = watched();
+            let (mut t, view) = (0.0, e.view);
+            e.profile.prefs.set_degrees_per_count(0.03);
+            flick(&mut e, &mut t, 400.0);
+            let a = shoot(&mut e, &mut t);
+            e.on_look(view, vec![Verdict { t: a, hit: None, sure: 0.0 }]);
+            assert_eq!(e.profile.memory.len(), 0);
+            flick(&mut e, &mut t, step);
+            let b = shoot(&mut e, &mut t);
+            e.on_look(view, vec![Verdict { t: b, hit: Some(true), sure: 0.95 }]);
+            assert_eq!((e.profile.rewards.game_hits, e.profile.rewards.game_misses), (1, misses));
+            if misses == 1 {
+                let got = e.profile.memory.items();
+                assert_eq!(got.len(), 1);
+                assert!(got[0].seen && (got[0].landed - 400.0 / 480.0).abs() < 0.04, "{}", got[0].landed);
+            }
+        }
     }
 
     #[test]
@@ -1031,11 +1061,11 @@ mod tests {
         let (mut t, view) = (0.0, e.view);
         flick(&mut e, &mut t, 400.0);
         let a = shoot(&mut e, &mut t);
-        e.on_look(view, vec![Verdict { t: a, hit: Some(false), off: None, sure: 0.7 }]);
+        e.on_look(view, vec![Verdict { t: a, hit: Some(false), sure: 0.7 }]);
         assert_eq!(e.profile.memory.len(), 0);
         flick(&mut e, &mut t, 80.0);
         let b = shoot(&mut e, &mut t);
-        e.on_look(view, vec![Verdict { t: b, hit: Some(true), off: Some([0.0; 2]), sure: 0.95 }]);
+        e.on_look(view, vec![Verdict { t: b, hit: Some(true), sure: 0.95 }]);
         let got = e.profile.memory.items();
         assert_eq!(got.len(), 1);
         assert!((got[0].landed - 400.0 / 480.0).abs() < 0.04, "{}", got[0].landed);
@@ -1050,7 +1080,7 @@ mod tests {
             flick(&mut e, &mut t, 400.0);
             let at = shoot(&mut e, &mut t);
             let view = View { following, zoomed, ..View::default() };
-            e.on_look(view, vec![Verdict { t: at, hit: Some(false), off: Some([100.0, 0.0]), sure: 0.9 }]);
+            e.on_look(view, vec![Verdict { t: at, hit: Some(true), sure: 0.9 }]);
             assert_eq!(e.profile.memory.len(), 0);
         }
     }
