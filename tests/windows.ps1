@@ -121,10 +121,11 @@ Doctor "doctor-before" | Out-Null
 # The questions.
 Check "window can come to the front" (WaitFor 20 { Front })
 ClickAt 75 518
-foreach ($i in 1..4) { ClickAt 175 518 }
+foreach ($i in 1..4) { if ($arm) { Front | Out-Null }; ClickAt 175 518 }
 Shot "last-question"
-ClickAt 180 518
-Start-Sleep 2
+# A slow machine can lose this click to another window, so it gets a second try.
+function Saved { try { (Get-Content -Raw "$data\profile.json" | ConvertFrom-Json).setup_done } catch { $false } }
+foreach ($i in 1..2) { if (-not (Saved)) { Front | Out-Null; ClickAt 180 518; WaitFor 8 { Saved } | Out-Null } }
 Shot "finish"
 # Windows 11 asks about the taskbar in the bottom right corner. Say Yes. Server never asks.
 if ($os.ProductType -eq 1) {
@@ -135,7 +136,7 @@ if ($os.ProductType -eq 1) {
   Check "pinned to the taskbar" (WaitFor 20 { Get-ChildItem "$env:APPDATA\Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar" -Filter "*CurvePaw*" })
   Front | Out-Null; Start-Sleep 3; Shot "pinned"
 }
-Check "questions are saved" (WaitFor 45 { (Get-Content -Raw "$data\profile.json" | ConvertFrom-Json).setup_done })
+Check "questions are saved" (WaitFor 45 { Saved })
 Check "starts with Windows" ((Get-ItemProperty "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run").CurvePaw -eq "`"$installed`" --minimized")
 
 if (-not $arm) {
