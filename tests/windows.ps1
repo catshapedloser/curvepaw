@@ -60,6 +60,17 @@ function Open($exe, $seconds = 30) {
   $p = [Diagnostics.Process]::Start($i); $p.WaitForExit($seconds * 1000)
 }
 function Diagnose {
+  if (-not (Get-Process CurvePaw -ErrorAction SilentlyContinue)) {
+    $i = New-Object Diagnostics.ProcessStartInfo $installed; $i.UseShellExecute = $false; $i.RedirectStandardError = $true
+    $i.EnvironmentVariables["RUST_BACKTRACE"] = "1"
+    $p = [Diagnostics.Process]::Start($i); $t = Get-Date
+    if ($p.WaitForExit(12000)) {
+      Say ("  it closed after {0:n1} s with code 0x{1:x}" -f ((Get-Date) - $t).TotalSeconds, $p.ExitCode)
+      Say "  it said: $($p.StandardError.ReadToEnd())"
+    } else { Say "  it stays open on a second try" }
+  }
+  Get-WinEvent -FilterHashtable @{ LogName = "Application"; StartTime = (Get-Date).AddMinutes(-3) } -ErrorAction SilentlyContinue |
+    Select-Object -First 6 | ForEach-Object { Say "  event $($_.Id) $($_.ProviderName): $(($_.Message -split "`n" | Select-Object -First 12) -join ' | ')" }
   Get-Process CurvePaw, WerFault, installer -ErrorAction SilentlyContinue | ForEach-Object { Say "  process $($_.Id) $($_.Path) '$($_.MainWindowTitle)'" }
   if (Test-Path "$env:APPDATA\CurvePaw\crash.log") { Say (Get-Content -Raw "$env:APPDATA\CurvePaw\crash.log") }
   Get-WinEvent -FilterHashtable @{ LogName = "Application"; Level = 2; StartTime = (Get-Date).AddMinutes(-10) } -ErrorAction SilentlyContinue |
