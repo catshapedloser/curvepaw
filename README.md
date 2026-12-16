@@ -37,7 +37,7 @@ Everything it learns stays in `%APPDATA%\CurvePaw`.
 
 On Windows: `cargo build --release`. A C and C++ compiler is needed for the screen reader and the video decoder.
 
-From a Mac, with [cargo-zigbuild](https://github.com/rust-cross/cargo-zigbuild): `./release.sh`.
+From a Mac, with [cargo-zigbuild](https://github.com/rust-cross/cargo-zigbuild): `bash release.sh`.
 
 ## Test it
 
