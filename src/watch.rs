@@ -364,6 +364,12 @@ impl Watcher {
 pub use live::start;
 #[cfg(not(windows))]
 pub fn start(_: crate::engine::Shared) {}
+#[cfg(not(windows))]
+pub fn try_screen() -> Result<(usize, usize), i32> {
+    Ok((1920, 1080))
+}
+#[cfg(windows)]
+pub use live::try_screen;
 
 #[cfg(windows)]
 mod live {
@@ -414,6 +420,17 @@ mod live {
             // SAFETY: made by `cp_open` and closed once.
             unsafe { cp_close(self.raw) }
         }
+    }
+
+    /// For the doctor: opens the main screen the way a game is read, then lets go.
+    pub fn try_screen() -> Result<(usize, usize), i32> {
+        use windows_sys::Win32::Foundation::POINT;
+        use windows_sys::Win32::Graphics::Gdi::{MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint};
+        // SAFETY: only looks up the main monitor.
+        let monitor = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
+        let mut eye = Eye::open(monitor.cast())?;
+        // A still screen gives no new picture, which is fine.
+        eye.grab().map(|_| (eye.w, eye.h)).map_err(|()| 0)
     }
 
     /// Watches whenever a game has the mouse. Sleeps the rest of the time.

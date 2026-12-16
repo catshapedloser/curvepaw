@@ -36,7 +36,7 @@ mod imp {
     use windows_sys::Win32::UI::Input::*;
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-    fn wide(s: &str) -> Vec<u16> {
+    pub(crate) fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain([0]).collect()
     }
 
@@ -278,6 +278,82 @@ mod imp {
         unsafe { MessageBoxW(null_mut(), wide(text).as_ptr(), wide("CurvePaw").as_ptr(), MB_ICONERROR) };
     }
 
+    /// A plain message that works even when the app's own window can't open.
+    pub fn inform(text: &str) {
+        // SAFETY: both strings are null terminated and outlive the call.
+        unsafe { MessageBoxW(null_mut(), wide(text).as_ptr(), wide("CurvePaw").as_ptr(), MB_ICONINFORMATION | MB_SETFOREGROUND) };
+    }
+
+    /// True for Yes.
+    pub fn ask(text: &str) -> bool {
+        // SAFETY: as above.
+        unsafe { MessageBoxW(null_mut(), wide(text).as_ptr(), wide("CurvePaw").as_ptr(), MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND) == IDYES }
+    }
+
+    /// Runs `then` when an update or the uninstaller needs this copy to close.
+    pub fn when_asked_to_quit(then: impl FnOnce() + Send + 'static) {
+        std::thread::spawn(move || {
+            // SAFETY: waits on an event this thread made and keeps.
+            unsafe {
+                let h = CreateEventW(null(), 0, 0, wide("CurvePawQuit").as_ptr());
+                if !h.is_null() && WaitForSingleObject(h, INFINITE) == 0 {
+                    then();
+                }
+            }
+        });
+    }
+
+    /// Major version and build, as Windows really is.
+    pub fn version() -> (u32, u32) {
+        use windows_sys::Wdk::System::SystemServices::RtlGetVersion;
+        use windows_sys::Win32::System::SystemInformation::OSVERSIONINFOW;
+        // SAFETY: fills a local whose size is set as required.
+        unsafe {
+            let mut v: OSVERSIONINFOW = zeroed();
+            v.dwOSVersionInfoSize = size_of::<OSVERSIONINFOW>() as u32;
+            RtlGetVersion(&mut v);
+            (v.dwMajorVersion, v.dwBuildNumber)
+        }
+    }
+
+    /// The graphics driver's OpenGL version and name, which the window needs.
+    pub fn graphics() -> Option<(String, String)> {
+        use windows_sys::Win32::Graphics::Gdi::{GetDC, ReleaseDC};
+        use windows_sys::Win32::Graphics::OpenGL::*;
+        // SAFETY: a hidden window of a built-in kind, and everything made here is
+        // removed again in order. The texts are copied before that.
+        unsafe {
+            let w = CreateWindowExW(0, wide("STATIC").as_ptr(), null(), WS_POPUP, 0, 0, 8, 8, null_mut(), null_mut(), null_mut(), null());
+            if w.is_null() {
+                return None;
+            }
+            let dc = GetDC(w);
+            let mut f: PIXELFORMATDESCRIPTOR = zeroed();
+            f.nSize = size_of::<PIXELFORMATDESCRIPTOR>() as u16;
+            f.nVersion = 1;
+            f.dwFlags = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER;
+            f.cColorBits = 32;
+            let mut found = None;
+            if SetPixelFormat(dc, ChoosePixelFormat(dc, &f), &f) != 0 {
+                let gl = wglCreateContext(dc);
+                if !gl.is_null() && wglMakeCurrent(dc, gl) != 0 {
+                    let text = |what| {
+                        let p = glGetString(what);
+                        if p.is_null() { String::new() } else { std::ffi::CStr::from_ptr(p.cast()).to_string_lossy().into_owned() }
+                    };
+                    found = Some((text(GL_VERSION), text(GL_RENDERER)));
+                    wglMakeCurrent(dc, null_mut());
+                }
+                if !gl.is_null() {
+                    wglDeleteContext(gl);
+                }
+            }
+            ReleaseDC(w, dc);
+            DestroyWindow(w);
+            found
+        }
+    }
+
     /// Custom Curve has its own driver, so both at once would stack.
     pub fn custom_curve_open() -> bool {
         ["Custom Curve LE", "Custom Curve", "Custom Curve Pro"].iter().any(|n| {
@@ -291,6 +367,13 @@ mod imp {
         let mut v = [0i32; 3];
         // SAFETY: SPI_GETMOUSE writes exactly three integers.
         unsafe { SystemParametersInfoW(SPI_GETMOUSE, 0, v.as_mut_ptr().cast(), 0) != 0 && v[2] != 0 }
+    }
+
+    /// Turns it off, the same way the switch in mouse settings does.
+    pub fn turn_off_windows_acceleration() -> bool {
+        let mut v = [0i32; 3];
+        // SAFETY: this setting reads exactly three integers. Zeros mean none.
+        unsafe { SystemParametersInfoW(SPI_SETMOUSE, 0, v.as_mut_ptr().cast(), SPIF_UPDATEINIFILE | SPIF_SENDCHANGE) != 0 }
     }
 
     /// "Animation effects" in Windows accessibility settings.
@@ -393,6 +476,22 @@ mod other {
     pub fn repair_startup() {}
     pub fn alert(text: &str) {
         eprintln!("{text}");
+    }
+    pub fn inform(text: &str) {
+        eprintln!("{text}");
+    }
+    pub fn ask(_: &str) -> bool {
+        false
+    }
+    pub fn when_asked_to_quit(_: impl FnOnce() + Send + 'static) {}
+    pub fn version() -> (u32, u32) {
+        (10, 26100)
+    }
+    pub fn graphics() -> Option<(String, String)> {
+        Some(("4.6".into(), "test".into()))
+    }
+    pub fn turn_off_windows_acceleration() -> bool {
+        true
     }
     pub fn custom_curve_open() -> bool {
         false

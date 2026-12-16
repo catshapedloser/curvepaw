@@ -1,7 +1,9 @@
 pub mod app;
 pub mod curve;
+pub mod doctor;
 pub mod driver;
 pub mod engine;
+pub mod install;
 pub mod learn;
 pub mod practice;
 pub mod skills;

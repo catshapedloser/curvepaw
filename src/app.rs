@@ -1,8 +1,10 @@
 //! The main window: menu bar, curve, and the pages behind the menus.
 
 use crate::curve::{Curve, Kind, Preset};
+use crate::doctor::{self, Finding, Fix, Health};
 use crate::driver::{self, Problem};
 use crate::engine::{self, DriverState, Shared, lock};
+use crate::install::{self, Driver, Pin, PinJob};
 use crate::learn::Zone;
 use crate::practice::Practice;
 use crate::skills::{LEVELS, SKILLS};
@@ -11,7 +13,7 @@ use crate::ui::*;
 use crate::video::{self, Found};
 use crate::windows;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use eframe::egui::{self, Align2, Color32, CursorIcon, FontId, Key, MenuBar, Pos2, Rect, RichText, Sense, Shape, Stroke, Ui, ViewportCommand, pos2, vec2};
 use std::time::{Duration, Instant};
 
@@ -22,9 +24,12 @@ pub enum Page {
     Aim,
     History,
     Clips,
-    Check,
+    Doctor,
     Help,
 }
+
+/// An update or the uninstaller needs the app to close for real.
+pub static QUIT: AtomicBool = AtomicBool::new(false);
 
 /// A clip being read on its own thread.
 struct ClipJob {
@@ -38,6 +43,13 @@ impl Drop for ClipJob {
     fn drop(&mut self) {
         self.stop.store(true, Relaxed);
     }
+}
+
+/// One repair, running on its own thread.
+struct Repair {
+    fix: Fix,
+    step: Arc<Mutex<String>>,
+    done: mpsc::Receiver<Result<&'static str, String>>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -64,6 +76,20 @@ pub struct App {
     menu_at: Option<usize>,
     answers: Prefs,
     with_windows: bool,
+    want_pin: bool,
+    want_driver: bool,
+    pin_job: Option<PinJob>,
+    pin_asked: Instant,
+    pin: Option<Pin>,
+    /// What the mouse driver needs, and when that was checked.
+    driver_needs: Option<(Instant, Driver)>,
+    /// The doctor's look at everything, while it's running.
+    exam: Option<mpsc::Receiver<Vec<Finding>>>,
+    findings: Vec<Finding>,
+    repair: Option<Repair>,
+    repaired: Option<(Fix, Result<&'static str, String>)>,
+    /// Go on to the next problem when this one is fixed.
+    fix_all: bool,
     practice: Option<Practice>,
     message: Option<(String, Instant)>,
     show_wanted: bool,
@@ -71,7 +97,6 @@ pub struct App {
     ask_forget: bool,
     /// Version count when the last change was shown.
     told: usize,
-    checks: Option<(Instant, [bool; 2])>,
     /// The current piece of advice, and when it was worked out.
     tip: Option<(Instant, Option<(Advice, String, String, Option<&'static str>)>)>,
     /// A copy for the aim page, so drawing it never holds up the mouse.
@@ -99,13 +124,23 @@ impl App {
             menu_at: None,
             answers: prefs,
             with_windows: true,
+            want_pin: true,
+            want_driver: true,
+            pin_job: None,
+            pin_asked: Instant::now(),
+            pin: None,
+            driver_needs: None,
+            exam: None,
+            findings: vec![],
+            repair: None,
+            repaired: None,
+            fix_all: false,
             practice: None,
             message: None,
             show_wanted: true,
             quitting: false,
             ask_forget: false,
             told,
-            checks: None,
             tip: None,
             page_copy: None,
             clip_job: None,
@@ -141,7 +176,7 @@ impl App {
         self.undo.clear();
         self.redo.clear();
         let off = matches!(lock(&self.shared).driver, DriverState::Off(Problem::Missing | Problem::Version(..)));
-        self.say(if off { "Saved. It works in Practice now, and everywhere once Raw Accel is installed." } else { "Applied. I'll keep learning from here." });
+        self.say(if off { "Saved. It works in Practice now, and in games once the mouse driver is in." } else { "Applied. I'll keep learning from here." });
     }
 
     /// Follows changes the tuner made, unless there are edits in progress.
@@ -224,9 +259,8 @@ impl App {
                     self.page = Page::Help;
                     ui.close();
                 }
-                if ui.button("Check my setup").clicked() {
-                    self.page = Page::Check;
-                    self.checks = None;
+                if ui.button("Doctor").clicked() {
+                    self.see_doctor();
                     ui.close();
                 }
                 if ui.button("Get the Raw Accel driver").clicked() {
@@ -273,6 +307,13 @@ impl App {
             && let Err(e) = windows::set_start_with_windows(on)
         {
             self.say(format!("Windows wouldn't change that: {e}"));
+        }
+        if ui.button("Pin to taskbar").clicked() {
+            self.pin_to_taskbar();
+            if self.pin == Some(Pin::ByHand) {
+                self.say("Right-click CurvePaw on the taskbar and choose Pin to taskbar.");
+            }
+            ui.close();
         }
         ui.separator();
         if ui.button("Answer the questions again").clicked() {
@@ -394,8 +435,136 @@ impl App {
         bar.add(egui::Label::new(RichText::new(text).color(color).size(12.5)).wrap());
     }
 
+    /// What the mouse driver needs, if anything.
+    fn driver_needs(&mut self) -> Driver {
+        if !matches!(lock(&self.shared).driver, DriverState::Off(Problem::Missing | Problem::Version(..))) {
+            return Driver::Ready;
+        }
+        match self.driver_needs {
+            Some((t, d)) if t.elapsed() < Duration::from_secs(3) => d,
+            _ => {
+                let d = install::driver_state();
+                self.driver_needs = Some((Instant::now(), d));
+                d
+            }
+        }
+    }
+
+    fn start_repair(&mut self, fix: Fix) {
+        if self.repair.is_some() {
+            return;
+        }
+        if fix == Fix::Restart {
+            // Windows may not leave time for the usual save.
+            let saved = lock(&self.shared).save();
+            if let Err(e) = saved {
+                self.say(format!("Couldn't save first: {e}"));
+                return;
+            }
+        }
+        let (tx, done) = mpsc::channel();
+        let step = Arc::new(Mutex::new(String::from("Working...")));
+        let told = step.clone();
+        std::thread::spawn(move || {
+            let say = |s: &str| s.clone_into(&mut told.lock().unwrap_or_else(PoisonError::into_inner));
+            tx.send(doctor::repair(fix, say)).ok();
+        });
+        self.repaired = None;
+        self.repair = Some(Repair { fix, step, done });
+    }
+
+    /// Windows' question can be hidden or ignored, so it only holds things up
+    /// for a short while.
+    fn pin_first(&self) -> bool {
+        self.pin == Some(Pin::Asking) && self.pin_asked.elapsed() < Duration::from_secs(20)
+    }
+
+    fn pin_to_taskbar(&mut self) {
+        self.pin_job = install::ask_for_pin();
+        self.pin_asked = Instant::now();
+        self.pin = Some(if self.pin_job.is_some() { Pin::Asking } else { Pin::ByHand });
+    }
+
+    fn repair_step(&self) -> Option<String> {
+        self.repair.as_ref().map(|r| r.step.lock().unwrap_or_else(PoisonError::into_inner).clone())
+    }
+
+    /// Collects what finished in the background.
+    fn look_in(&mut self) {
+        let result = self.repair.as_ref().and_then(|r| match r.done.try_recv() {
+            Ok(x) => Some(x),
+            Err(mpsc::TryRecvError::Disconnected) => Some(Err("That stopped unexpectedly. Try again.".into())),
+            Err(mpsc::TryRecvError::Empty) => None,
+        });
+        if let (Some(result), Some(r)) = (result, &self.repair) {
+            let fix = r.fix;
+            self.repair = None;
+            self.driver_needs = None;
+            self.say(match &result {
+                Ok(s) => (*s).to_owned(),
+                Err(e) => e.clone(),
+            });
+            self.repaired = Some((fix, result));
+            if self.page == Page::Doctor {
+                self.see_doctor();
+            }
+        }
+        if let Some(Ok(found)) = self.exam.as_ref().map(|e| e.try_recv()) {
+            self.findings = found;
+            self.exam = None;
+            let next = self.findings.iter().filter(|f| f.health == Health::Bad).filter_map(|f| f.fix).find(|f| *f != Fix::Restart);
+            if std::mem::take(&mut self.fix_all)
+                && self.repaired.as_ref().is_some_and(|r| r.1.is_ok())
+                && let Some(fix) = next.filter(|f| self.repaired.as_ref().is_none_or(|r| r.0 != *f))
+            {
+                self.start_repair(fix);
+                self.fix_all = true;
+            }
+        }
+        if let Some(job) = &self.pin_job {
+            self.pin = Some(job.state());
+            if self.pin != Some(Pin::Asking) {
+                self.pin_job = None;
+            }
+        }
+    }
+
+    fn see_doctor(&mut self) {
+        self.page = Page::Doctor;
+        let dir = lock(&self.shared).dir().to_owned();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || tx.send(doctor::examine(&dir)).ok());
+        self.exam = Some(rx);
+    }
+
+    /// The line above the chart while games can't feel the curve yet.
+    fn driver_bar(&mut self, ui: &mut Ui, at: Rect) -> bool {
+        let needs = self.driver_needs();
+        let (text, label) = match needs {
+            Driver::Ready => return false,
+            Driver::Missing | Driver::Other if !install::is_x64() => return false,
+            Driver::Missing | Driver::Other => ("Games can't feel your curve until the mouse driver is in.", "Set it up"),
+            Driver::Restart => ("Restart your PC once, and games will feel your curve.", "Restart now"),
+            Driver::Stuck => ("Windows isn't loading the mouse driver.", "Doctor"),
+        };
+        let mut bar = ui.new_child(egui::UiBuilder::new().max_rect(at).layout(egui::Layout::right_to_left(egui::Align::Center)));
+        let step = self.repair_step();
+        if step.is_none() && bar.button(label).clicked() {
+            match needs {
+                Driver::Restart => self.start_repair(Fix::Restart),
+                Driver::Stuck => self.see_doctor(),
+                _ => self.start_repair(Fix::Driver),
+            }
+        }
+        bar.add(egui::Label::new(RichText::new(step.as_deref().unwrap_or(text)).color(YELLOW).size(13.5)).truncate());
+        true
+    }
+
     /// One line above the chart when a setup answer looks wrong for this person.
     fn tip_bar(&mut self, ui: &mut Ui, at: Rect) {
+        if self.driver_bar(ui, at) {
+            return;
+        }
         if self.tip.as_ref().is_none_or(|t| t.0.elapsed() > Duration::from_secs(20)) {
             // Replaying every shot takes a moment, so not on every frame.
             let copy = lock(&self.shared).profile.clone();
@@ -590,7 +759,11 @@ impl App {
 
     fn setup(&mut self, ui: &mut Ui, step: usize) {
         const STEPS: usize = 6;
+        if step >= STEPS {
+            return self.ready(ui);
+        }
         let again = lock(&self.shared).profile.setup_done;
+        let no_driver = matches!(self.driver_needs(), Driver::Missing | Driver::Other) && install::is_x64();
         let a = &mut self.answers;
         ui.label(RichText::new(format!("Question {} of {STEPS}", step + 1)).color(DIM));
         match step {
@@ -684,6 +857,13 @@ impl App {
                     a.mode = if ask { Mode::Ask } else { Mode::Auto };
                 }
                 ui.checkbox(&mut self.with_windows, "Start with Windows, so the curve is always on");
+                if !again {
+                    ui.checkbox(&mut self.want_pin, "Pin it to my taskbar");
+                }
+                if no_driver {
+                    ui.checkbox(&mut self.want_driver, "Install the Raw Accel mouse driver, so games feel the curve")
+                        .on_hover_text("Free and signed. It comes from Raw Accel's own page. Windows asks for permission, then your PC needs one restart.");
+                }
             }
         }
         let all = ui.max_rect();
@@ -700,11 +880,83 @@ impl App {
             if main_button(&mut bar, "Next").clicked() {
                 self.page = Page::Setup(step + 1);
             }
+        } else if !again {
+            if main_button(&mut bar, "Finish").clicked() {
+                self.finish_setup();
+                self.page = Page::Setup(STEPS);
+                if self.want_pin {
+                    self.pin_to_taskbar();
+                }
+            }
         } else if main_button(&mut bar, "Start practice").clicked() {
             self.finish_setup();
             self.practice = Some(Practice::new(self.shared.clone(), bar.ctx()));
         } else if button(&mut bar, "Skip practice", true).clicked() {
             self.finish_setup();
+        }
+    }
+
+    /// Shown once, after the questions: the last things that need Windows.
+    fn ready(&mut self, ui: &mut Ui) {
+        // One question from Windows at a time.
+        if self.want_driver && !self.pin_first() && self.repair.is_none() {
+            self.want_driver = false;
+            if matches!(self.driver_needs(), Driver::Missing | Driver::Other) && install::is_x64() {
+                self.start_repair(Fix::Driver);
+            }
+        }
+        let needs = self.driver_needs();
+        title(ui, match needs {
+            _ if self.repair.is_some() || self.pin_first() => "Getting ready...",
+            Driver::Ready => "You're set",
+            _ => "Almost there",
+        });
+        ui.add_space(8.0);
+        let line = |ui: &mut Ui, done: bool, what: &str, more: &str| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(if done { "Done" } else { "Next" }).font(bold(12.5)).color(if done { GREEN } else { YELLOW }));
+                ui.label(RichText::new(what).strong());
+            });
+            if !more.is_empty() {
+                ui.indent("more", |ui| note(ui, more));
+            }
+            ui.add_space(8.0);
+        };
+        line(ui, true, "Your curve is made", "Practice uses it already.");
+        match self.pin {
+            Some(Pin::Asking) => line(ui, false, "Pin to taskbar", "Windows is asking. Choose Yes. If you don't see it, right-click CurvePaw on the taskbar and choose Pin to taskbar."),
+            Some(Pin::Done) => line(ui, true, "Pinned to your taskbar", ""),
+            Some(Pin::Declined) => line(ui, false, "Not pinned", "To pin it later, right-click CurvePaw on the taskbar and choose Pin to taskbar."),
+            Some(Pin::ByHand) => line(ui, false, "Pin to taskbar", "Windows only lets you do this one: right-click CurvePaw on the taskbar and choose Pin to taskbar."),
+            None => {}
+        }
+        if let Some(step) = self.repair_step() {
+            line(ui, false, "Mouse driver", &step);
+        } else {
+            match (needs, &self.repaired) {
+                (Driver::Ready, _) => line(ui, true, "Games can feel your curve", ""),
+                (Driver::Restart, _) => line(ui, false, "Restart your PC once", "The mouse driver is in. After the restart, games feel your curve and CurvePaw starts by itself. Save your work first."),
+                (_, Some((Fix::Driver, Err(why)))) => line(ui, false, "The mouse driver isn't in yet", why),
+                _ if !install::is_x64() => line(ui, false, "Games can't feel the curve on this PC", "It has an ARM processor, and Raw Accel's driver download doesn't support that. Practice works."),
+                _ => line(ui, false, "The mouse driver isn't in yet", "Until it is, the curve only works in Practice."),
+            }
+        }
+        let all = ui.max_rect();
+        let row = Rect::from_min_size(pos2(all.left(), all.bottom() - 38.0), vec2(all.width(), 38.0));
+        let mut bar = ui.new_child(egui::UiBuilder::new().max_rect(row).layout(egui::Layout::left_to_right(egui::Align::Center)));
+        let busy = self.repair.is_some();
+        if needs == Driver::Restart && !busy && main_button(&mut bar, "Restart now").clicked() {
+            self.start_repair(Fix::Restart);
+        }
+        if matches!(needs, Driver::Missing | Driver::Other) && !busy && install::is_x64() && main_button(&mut bar, "Install the driver").clicked() {
+            self.start_repair(Fix::Driver);
+        }
+        if (if needs == Driver::Ready { main_button(&mut bar, "Start practice") } else { button(&mut bar, "Start practice", true) }).clicked() {
+            self.page = Page::Curve;
+            self.practice = Some(Practice::new(self.shared.clone(), bar.ctx()));
+        }
+        if button(&mut bar, "See my curve", true).clicked() {
+            self.page = Page::Curve;
         }
     }
 
@@ -977,17 +1229,50 @@ impl App {
         });
     }
 
-    fn check(&mut self, ui: &mut Ui) {
-        title(ui, "Check my setup");
+    fn doctor(&mut self, ui: &mut Ui) {
+        title(ui, "Doctor");
         ui.add_space(6.0);
-        let [other, accel] = match self.checks {
-            Some((t, v)) if t.elapsed() < Duration::from_secs(1) => v,
-            _ => {
-                let v = [windows::custom_curve_open(), windows::windows_acceleration_on()];
-                self.checks = Some((Instant::now(), v));
-                v
+        if self.exam.is_some() && self.findings.is_empty() {
+            note(ui, "Looking at everything...");
+        }
+        let step = self.repair_step();
+        if let Some(s) = &step {
+            ui.label(RichText::new(s).color(YELLOW));
+        } else if let Some((_, Err(why))) = &self.repaired {
+            ui.label(RichText::new(why).color(YELLOW));
+        }
+        let mut wanted = None;
+        let mut found = std::mem::take(&mut self.findings);
+        // What needs doing comes first.
+        found.sort_by_key(|f| match f.health {
+            Health::Bad => 0,
+            Health::Note => 1,
+            Health::Good => 2,
+        });
+        for f in &found {
+            let (mark, color) = match f.health {
+                Health::Good => ("OK", GREEN),
+                Health::Note => ("Note", DIM),
+                Health::Bad => ("Fix", YELLOW),
+            };
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(mark).font(bold(12.5)).color(color));
+                ui.label(RichText::new(&f.what).strong());
+                if let Some(fix) = f.fix
+                    && ui.add_enabled(step.is_none(), egui::Button::new(fix.name())).clicked()
+                {
+                    wanted = Some(fix);
+                }
+            });
+            if !f.detail.is_empty() {
+                ui.indent("fix", |ui| note(ui, &f.detail));
             }
-        };
+            ui.add_space(4.0);
+        }
+        self.findings = found;
+        if let Some(fix) = wanted {
+            self.start_repair(fix);
+        }
         let (state, in_game) = {
             let e = lock(&self.shared);
             (e.driver.clone(), e.in_game)
@@ -1000,19 +1285,11 @@ impl App {
             if !ok {
                 ui.indent("fix", |ui| note(ui, fix));
             }
-            ui.add_space(6.0);
+            ui.add_space(4.0);
         };
-        match &state {
-            DriverState::Off(Problem::Missing) => row(
-                false,
-                "Raw Accel driver isn't installed",
-                "Games can only feel the curve through this free, signed driver. Use Help, Get the Raw Accel driver: download the 1.7 zip, run installer.exe, restart, then press Apply.",
-            ),
-            DriverState::Off(why) => row(false, "The driver isn't using your curve", &why.to_string()),
-            _ => row(true, "Raw Accel driver is using your curve", ""),
+        if let DriverState::Off(why @ (Problem::TurnedOff | Problem::Taken | Problem::Failed(_))) = &state {
+            row(false, "Your curve isn't on", &why.to_string());
         }
-        row(!other, if other { "Custom Curve is open too" } else { "Custom Curve isn't open" }, "It has its own driver, so two curves would stack. In Custom Curve, set a flat line at 1.00 and press Apply, then close it.");
-        row(!accel, if accel { "Windows pointer acceleration is on" } else { "Windows pointer acceleration is off" }, "It adds a second curve on the desktop and in some older games. Turn off Enhance pointer precision in Windows mouse settings.");
         let (watch, learn, watch_note, shots, view, save_error) = {
             let e = lock(&self.shared);
             let p = &e.profile;
@@ -1043,8 +1320,8 @@ impl App {
             ("Keeping score", "Each change is compared with the curve before it, and undone if you aim worse. When nothing needs fixing, Practice tests a small variation against your curve, target by target, and keeps it only if it's clearly better."),
             ("Getting used to it", "Changes are small, at least five minutes apart, and never while you move or fight. If you want it to hold still before a big match, use Options, Tuning, Off."),
             ("Practice", "Points come from clean, quick hits and staying on the moving target. After a warm-up, each round trains what your best shots already do. About 50 minutes a day is where most of the gain is."),
-            ("If something feels off", "Open My aim, then Changes, and press Go back beside any earlier curve. Help, Check my setup shows what needs fixing."),
-            ("Your data", "Everything stays on this PC. CurvePaw never goes online, and never saves pictures of your game."),
+            ("If something feels off", "Open My aim, then Changes, and press Go back beside any earlier curve. Help, Doctor finds what's wrong and fixes what it can. It's in the Start menu too, for when this window won't open."),
+            ("Your data", "Everything stays on this PC. CurvePaw goes online only when you tell it to install the mouse driver, to get it from Raw Accel's own page. It never saves pictures of your game."),
         ] {
             section(ui, h);
             ui.label(s);
@@ -1061,7 +1338,7 @@ impl App {
                 Page::Aim => self.aim(ui),
                 Page::History => self.history(ui),
                 Page::Clips => self.clips(ui),
-                Page::Check => self.check(ui),
+                Page::Doctor => self.doctor(ui),
                 _ => self.help(ui),
             }
         });
@@ -1069,6 +1346,24 @@ impl App {
         let mut bar = ui.new_child(egui::UiBuilder::new().max_rect(row).layout(egui::Layout::left_to_right(egui::Align::Center)));
         if button(&mut bar, "Back", true).clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
             self.page = Page::Curve;
+        }
+        if page == Page::Doctor {
+            let fixes: Vec<Fix> = self.findings.iter().filter(|f| f.health == Health::Bad).filter_map(|f| f.fix).collect();
+            // One at a time, with a restart always last.
+            let next = fixes.iter().find(|f| **f != Fix::Restart).or(fixes.first()).copied();
+            if let Some(fix) = next.filter(|_| self.repair.is_none())
+                && main_button(&mut bar, if fix == Fix::Restart { "Restart now" } else { "Fix it" }).clicked()
+            {
+                self.fix_all = fix != Fix::Restart;
+                self.start_repair(fix);
+            }
+            if button(&mut bar, "Check again", self.exam.is_none()).clicked() {
+                self.see_doctor();
+            }
+            if button(&mut bar, "Copy report", !self.findings.is_empty()).clicked() {
+                bar.ctx().copy_text(doctor::report(&self.findings));
+                self.say("Copied.");
+            }
         }
         if page == Page::Aim {
             if main_button(&mut bar, "Practice").clicked() {
@@ -1117,6 +1412,7 @@ impl eframe::App for App {
         if let Some(p) = &mut self.practice {
             p.look_out(ctx);
         }
+        self.quitting |= QUIT.load(Relaxed);
         if ctx.input(|i| i.viewport().close_requested()) && !self.quitting {
             let stay = {
                 let p = &lock(&self.shared).profile;
@@ -1142,6 +1438,7 @@ impl eframe::App for App {
             return;
         }
         self.follow();
+        self.look_in();
         self.clip_finished();
         // Enough to keep the speed bar and status fresh without using the CPU.
         ctx.request_repaint_after(Duration::from_millis(if !ctx.input(|i| i.focused) { 250 } else if lively() { 16 } else { 50 }));
@@ -1345,7 +1642,10 @@ pub fn demo(app: &mut App, page: &str) {
     app.page = match page {
         "aim" => Page::Aim,
         "history" => Page::History,
-        "check" => Page::Check,
+        "doctor" | "check" => {
+            app.see_doctor();
+            Page::Doctor
+        }
         "clips" => Page::Clips,
         "help" => Page::Help,
         p if p.starts_with("setup") => Page::Setup(p[5..].parse().unwrap_or(0)),

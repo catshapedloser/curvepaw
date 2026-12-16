@@ -573,6 +573,10 @@ impl Engine {
         save_profile(&self.profile, &self.dir.join("profile.json"))
     }
 
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
     pub fn touch(&mut self) {
         self.dirty = true;
     }

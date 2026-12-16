@@ -1,6 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use curvepaw::{app::App, engine, ui, windows};
+use curvepaw::{app::{App, QUIT}, doctor, engine, install, ui, windows};
 use eframe::egui;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -17,10 +17,17 @@ fn data_dir() -> PathBuf {
 }
 
 fn main() -> eframe::Result {
+    let dir = data_dir();
+    if let Some(code) = install::begin(&dir) {
+        std::process::exit(code);
+    }
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|a| a == "--doctor") {
+        std::process::exit(doctor::run(&dir, &args));
+    }
     if !windows::only_copy() {
         return Ok(());
     }
-    let dir = data_dir();
     std::fs::create_dir_all(&dir).ok();
     keep_crash_notes(dir.join("crash.log"));
     windows::repair_startup();
@@ -44,6 +51,16 @@ fn main() -> eframe::Result {
             ui::install(&cc.egui_ctx);
             // Only now that the window library has set itself up.
             engine::start(&shared);
+            let (ctx, s) = (cc.egui_ctx.clone(), shared.clone());
+            windows::when_asked_to_quit(move || {
+                QUIT.store(true, std::sync::atomic::Ordering::Relaxed);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                ctx.request_repaint();
+                // In case the window is stuck.
+                std::thread::sleep(std::time::Duration::from_secs(4));
+                engine::lock(&s).save().ok();
+                std::process::exit(0);
+            });
             if minimized {
                 cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
             }
@@ -57,7 +74,9 @@ fn main() -> eframe::Result {
         }),
     );
     if let Err(e) = &result {
-        windows::alert(&format!("CurvePaw couldn't open its window. Updating your graphics driver usually fixes this.\n\n{e}"));
+        if windows::ask(&format!("CurvePaw couldn't open its window. Updating your graphics driver usually fixes this.\n\n{e}\n\nRun the doctor now?")) {
+            doctor::run(&data_dir(), &[]);
+        }
     }
     result
 }
