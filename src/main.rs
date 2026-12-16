@@ -1,0 +1,120 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use curvepaw::{app::App, engine, ui, windows};
+use eframe::egui;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+fn data_dir() -> PathBuf {
+    if let Some(d) = std::env::var_os("CURVEPAW_DATA") {
+        return d.into();
+    }
+    #[cfg(windows)]
+    let base = std::env::var_os("APPDATA").map(PathBuf::from);
+    #[cfg(not(windows))]
+    let base = std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Library/Application Support"));
+    base.unwrap_or_else(std::env::temp_dir).join("CurvePaw")
+}
+
+fn main() -> eframe::Result {
+    if !windows::only_copy() {
+        return Ok(());
+    }
+    let dir = data_dir();
+    std::fs::create_dir_all(&dir).ok();
+    keep_crash_notes(dir.join("crash.log"));
+    windows::repair_startup();
+    let profile = engine::load_or_new(&dir);
+    let minimized = std::env::args().any(|a| a == "--minimized") && profile.setup_done;
+    let shared = Arc::new(Mutex::new(engine::Engine::new(profile, dir)));
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")).unwrap_or_default();
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("CurvePaw")
+            .with_icon(icon)
+            .with_inner_size([648.0, 563.0])
+            .with_min_inner_size([600.0, 520.0])
+            .with_active(!minimized),
+        ..Default::default()
+    };
+    let result = eframe::run_native(
+        "CurvePaw",
+        options,
+        Box::new(move |cc| {
+            ui::install(&cc.egui_ctx);
+            // Only now that the window library has set itself up.
+            engine::start(&shared);
+            if minimized {
+                cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            }
+            #[allow(unused_mut)]
+            let mut app = App::new(shared);
+            #[cfg(debug_assertions)]
+            if let Ok(page) = std::env::var("CURVEPAW_SHOT") {
+                return Ok(Box::new(shot::Shot::new(app, page)));
+            }
+            Ok(Box::new(app))
+        }),
+    );
+    if let Err(e) = &result {
+        windows::alert(&format!("CurvePaw couldn't open its window. Updating your graphics driver usually fixes this.\n\n{e}"));
+    }
+    result
+}
+
+/// Writes down what went wrong, on this PC only, so it can be looked into.
+fn keep_crash_notes(path: PathBuf) {
+    let usual = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        use std::io::Write;
+        // Enough for many notes, never enough to fill a disk.
+        if std::fs::metadata(&path).map_or(0, |m| m.len()) < 200_000
+            && let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path)
+        {
+            writeln!(f, "{} v{}: {info}", curvepaw::tuner::unix_now(), env!("CARGO_PKG_VERSION")).ok();
+        }
+        usual(info);
+    }));
+}
+
+/// Saves a picture of one page and exits. Only in test builds.
+#[cfg(debug_assertions)]
+mod shot {
+    use super::*;
+
+    pub struct Shot {
+        app: App,
+        page: String,
+        frames: u32,
+    }
+    impl Shot {
+        pub fn new(mut app: App, page: String) -> Self {
+            curvepaw::app::demo(&mut app, page.split(':').next().unwrap_or(""));
+            Self { app, page, frames: 0 }
+        }
+    }
+    impl eframe::App for Shot {
+        fn logic(&mut self, ctx: &egui::Context, f: &mut eframe::Frame) {
+            self.app.logic(ctx, f);
+        }
+        fn ui(&mut self, ui: &mut egui::Ui, f: &mut eframe::Frame) {
+            if self.page.starts_with("practice") {
+                curvepaw::app::demo_practice(&self.app, ui, self.page.split(':').next().unwrap_or(""));
+            } else {
+                self.app.ui(ui, f);
+            }
+            self.frames += 1;
+            let ctx = ui.ctx().clone();
+            ctx.request_repaint();
+            if self.frames == 12 {
+                let path = self.page.split_once(':').map_or("shot.ppm", |p| p.1).to_owned();
+                ctx.request_screenshot(move |img| {
+                    let mut out = format!("P6 {} {} 255\n", img.resolution()[0], img.resolution()[1]).into_bytes();
+                    img.pixels().iter().for_each(|p| out.extend([p.r(), p.g(), p.b()]));
+                    std::fs::write(path, out).unwrap();
+                    std::process::exit(0);
+                });
+            }
+        }
+    }
+}
