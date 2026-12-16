@@ -12,6 +12,9 @@ $k = "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\OpenGLDrivers\MSOGL"
 New-Item -Force $k | Out-Null
 Set-ItemProperty $k DLL mesadrv.dll
 foreach ($p in @{ DriverVersion = 1; Flags = 1; Version = 2 }.GetEnumerator()) { Set-ItemProperty $k $p.Key $p.Value -Type DWord }
+# Mesa would pick Direct3D, which crashes without a card. Its own drawing works.
+$draw = if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") { "softpipe" } else { "llvmpipe" }
+"GALLIUM_DRIVER=$draw" | Add-Content $env:GITHUB_ENV
 
 # New machines can still be showing Windows' first questions over everything.
 "WWAHost", "UserOOBEBroker", "CloudExperienceHostBroker" | ForEach-Object { Stop-Process -Name $_ -Force -ErrorAction SilentlyContinue }

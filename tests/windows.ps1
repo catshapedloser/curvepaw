@@ -60,26 +60,6 @@ function Open($exe, $seconds = 30) {
   $p = [Diagnostics.Process]::Start($i); $p.WaitForExit($seconds * 1000)
 }
 function Diagnose {
-  Get-Process CurvePaw -ErrorAction SilentlyContinue | Stop-Process -Force
-  foreach ($try in "plain", "llvmpipe", "softpipe", "portable", "doctor") {
-    $i = New-Object Diagnostics.ProcessStartInfo $installed; $i.UseShellExecute = $false; $i.RedirectStandardError = $true
-    $i.EnvironmentVariables["RUST_BACKTRACE"] = "1"
-    if ($try -like "*pipe") { $i.EnvironmentVariables["GALLIUM_DRIVER"] = $try }
-    if ($try -eq "portable") { $i.Arguments = "--portable" }
-    if ($try -eq "doctor") { $i.Arguments = "--doctor --report `"$Out/diagnose.txt`"" }
-    $p = [Diagnostics.Process]::Start($i); $t = Get-Date
-    if ($p.WaitForExit(8000)) {
-      Say ("  {2}: closed after {0:n1} s with code 0x{1:x} {3}" -f ((Get-Date) - $t).TotalSeconds, $p.ExitCode, $try, $p.StandardError.ReadToEnd())
-    } else { Say "  ${try}: stays open"; Shot "diagnose-$try"; $p.Kill() }
-  }
-  if (Test-Path "$Out/diagnose.txt") { Say (Get-Content -Raw "$Out/diagnose.txt") }
-  if (-not $script:dumped) {
-    $script:dumped = $true
-    Invoke-WebRequest https://live.sysinternals.com/procdump64.exe -OutFile "$env:TEMP\procdump64.exe"
-    Say ((& "$env:TEMP\procdump64.exe" -accepteula -e 1 -f '""' -x $env:TEMP $installed 2>&1 | Select-Object -Last 25) -join "`n")
-  }
-  Get-WinEvent -FilterHashtable @{ LogName = "Application"; StartTime = (Get-Date).AddMinutes(-3) } -ErrorAction SilentlyContinue |
-    Select-Object -First 0 | ForEach-Object { Say "  event $($_.Id) $($_.ProviderName): $(($_.Message -split "`n" | Select-Object -First 12) -join ' | ')" }
   Get-Process CurvePaw, WerFault, installer -ErrorAction SilentlyContinue | ForEach-Object { Say "  process $($_.Id) $($_.Path) '$($_.MainWindowTitle)'" }
   if (Test-Path "$env:APPDATA\CurvePaw\crash.log") { Say (Get-Content -Raw "$env:APPDATA\CurvePaw\crash.log") }
   Get-WinEvent -FilterHashtable @{ LogName = "Application"; Level = 2; StartTime = (Get-Date).AddMinutes(-10) } -ErrorAction SilentlyContinue |
