@@ -2,15 +2,25 @@
 
 A Windows mouse curve editor, written in Rust, that learns how you aim and keeps tuning the curve to you, in Practice and while you play.
 
-**Early version.** The tuning is tested against simulated players on a Mac, the game reader on two real Valorant recordings, and the settings it writes against Raw Accel's own code. It has not been run on a real Windows PC yet. Please report what breaks.
+**Status:** early version. A script installs, uses, updates and removes it on GitHub's Windows Server 2025 (Intel/AMD) and Windows 11 (ARM) machines. On the first, the curve reached the real Raw Accel driver, started by hand because those machines can't restart. On the second, the taskbar pin worked. It hasn't been tried on a real gaming PC with a game running yet, so please report what you see.
 
-## Use it
+## Install it
 
-1. Install [Raw Accel 1.7](https://github.com/RawAccelOfficial/rawaccel/releases): unzip it, run `installer.exe`, and restart. It is the free, signed driver that lets games feel the curve.
-2. If you use Custom Curve, set it to a flat line at 1.00, press Apply there, and close it. Otherwise the two curves stack.
-3. Run `CurvePaw.exe`, answer six questions, and play a round or two of Practice.
+1. Download [CurvePaw.exe](https://github.com/catshapedloser/curvepaw/releases) and open it. It installs itself, adds Start menu and desktop shortcuts, and starts.
+2. Answer six questions and press Finish. It then asks Windows to pin it to your taskbar, installs the Raw Accel mouse driver, and starts with Windows from then on. Say Yes when Windows asks.
+3. Press Restart now. After that, games feel your curve.
 
-After that it runs by itself. Closing the window only minimizes it. Use File, Exit to quit. Windows may warn about the file because it isn't signed.
+Windows may say it doesn't know the app, because it isn't signed. Choose More info, then Run anyway. If you use Custom Curve, set it to a flat line at 1.00, press Apply there, and close it, or the two curves stack.
+
+- **Taskbar:** Windows always shows its own yes or no box for a pin. Older versions don't let apps ask at all. There, right-click CurvePaw on the taskbar and choose Pin to taskbar.
+- **Mouse driver:** [Raw Accel](https://github.com/RawAccelOfficial/rawaccel) is free and signed. CurvePaw gets version 1.7.1 from its own page, checks that it is exactly the file it was tested with, and runs its installer. Intel and AMD PCs only.
+- **Doctor:** if something is wrong, use Help, Doctor, or open CurvePaw Doctor from the Start menu. It checks everything CurvePaw needs and fixes what it can, even when the window won't open.
+- **Update:** open a newer CurvePaw.exe. It replaces the old one and keeps what it learned.
+- **Remove:** Windows Settings, Apps, CurvePaw. The driver stays, and `uninstaller.exe` in `C:\Program Files\Raw Accel driver` removes it.
+
+To run it without installing, use `CurvePaw.exe --portable`.
+
+After that it runs by itself. Closing the window only minimizes it. Use File, Exit to quit.
 
 ## What it does
 
@@ -27,7 +37,7 @@ After that it runs by itself. Closing the window only minimizes it. Use File, Ex
 
 - It uses Desktop Duplication, the same Windows feature screen recorders use. It is asked about during setup and has its own switch in Options.
 - It runs only while a window fills the screen and has the mouse, and reads up to 60 pictures a second to see how the view turns. To tell how a shot went, it goes by the game's own hit marker or kill badge.
-- Each picture is measured on your PC and dropped within a second. None are saved or sent. CurvePaw never goes online.
+- Each picture is measured on your PC and dropped within a second. None are saved or sent. CurvePaw goes online only to get the mouse driver, when you tell it to.
 - It never opens, reads or changes the game, never draws over it, never shows you where anyone is, and never moves the mouse or shoots.
 - Nobody can promise how every anti-cheat treats a program that reads the screen. Check your game's rules, and turn watching off if you are unsure. It still learns from the mouse alone.
 
@@ -42,6 +52,8 @@ From a Mac, with [cargo-zigbuild](https://github.com/rust-cross/cargo-zigbuild):
 ## Test it
 
 `cargo test --release`. Set `RAWACCEL_SRC` to a checkout of Raw Accel to also run our settings through the driver's own code.
+
+`tests/windows.ps1` installs, uses, updates and removes the app on a throwaway Windows machine. It downloads and installs the mouse driver there. GitHub runs it for every change.
 
 To see what it makes of a recording: `cargo run --release --example replay clip.mp4 shots.bmp 0 120` goes through a Valorant clip shot by shot, and `--example aim` shows how well it follows the view.
 
@@ -58,6 +70,8 @@ To see what it makes of a recording: `cargo run --release --example replay clip.
 | `src/watch.rs` | Works out how each shot went |
 | `src/driver.rs` | Talks to Raw Accel |
 | `src/windows.rs` | Mouse listener and other Windows calls |
+| `src/install.rs` | Installing, shortcuts, taskbar pin, mouse driver |
+| `src/doctor.rs` | Finds and fixes problems |
 | `src/video.rs` | Reads aim from clips |
 | `src/practice.rs` | Practice screen |
 | `src/rewards.rs` | Points and personal bests |
