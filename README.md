@@ -2,7 +2,7 @@
 
 A Windows mouse curve editor, written in Rust, that learns how you aim and keeps tuning the curve to you, in Practice and while you play.
 
-**Early version.** The tuning is tested against simulated players and made-up game footage on a Mac, and the settings it writes are checked against Raw Accel's own code. It has not been run on a real Windows PC yet. Please report what breaks.
+**Early version.** The tuning is tested against simulated players on a Mac, the game reader on two real Valorant recordings, and the settings it writes against Raw Accel's own code. It has not been run on a real Windows PC yet. Please report what breaks.
 
 ## Use it
 
@@ -15,7 +15,7 @@ After that it runs by itself. Closing the window only minimizes it. Use File, Ex
 ## What it does
 
 - **Learns from your mouse.** For each shot it compares how far your first move went with how far it had to go, and learns how short you like to stop.
-- **Watches your game, if you allow it.** It sees hit markers, finds who you missed and by how much, and spots your real sensitivity, scopes and replays. Shots it can't read stay unknown.
+- **Watches your game, if you allow it.** It sees hit markers and kill badges like Valorant's, works out how far off you were from the move that fixed it, and spots your real sensitivity, scopes and replays. Shots it can't read stay unknown.
 - **Tunes the curve.** Steps of up to 3%, at least five minutes apart, never in a fight or while you are moving. A change that makes you worse is undone.
 - **Replays your misses.** In Practice it tells you if a slower or faster curve would have hit, or if it wasn't the curve.
 - **Runs fair tests.** Practice switches between your curve and a small variation, target by target, and keeps the variation only if it is clearly better.
@@ -26,7 +26,7 @@ After that it runs by itself. Closing the window only minimizes it. Use File, Ex
 ## Watching your game, exactly
 
 - It uses Desktop Duplication, the same Windows feature screen recorders use. It is asked about during setup and has its own switch in Options.
-- It runs only while a window fills the screen and has the mouse, and reads up to 60 pictures a second to see how the view turns. It looks for hits and targets only after you shoot.
+- It runs only while a window fills the screen and has the mouse, and reads up to 60 pictures a second to see how the view turns. To tell how a shot went, it goes by the game's own hit marker or kill badge.
 - Each picture is measured on your PC and dropped within a second. None are saved or sent. CurvePaw never goes online.
 - It never opens, reads or changes the game, never draws over it, never shows you where anyone is, and never moves the mouse or shoots.
 - Nobody can promise how every anti-cheat treats a program that reads the screen. Check your game's rules, and turn watching off if you are unsure. It still learns from the mouse alone.
@@ -43,6 +43,8 @@ From a Mac, with [cargo-zigbuild](https://github.com/rust-cross/cargo-zigbuild):
 
 `cargo test --release`. Set `RAWACCEL_SRC` to a checkout of Raw Accel to also run our settings through the driver's own code.
 
+To see what it makes of a recording: `cargo run --release --example replay clip.mp4 shots.bmp 0 120` goes through a Valorant clip shot by shot, and `--example aim` shows how well it follows the view.
+
 ## Where things are
 
 | File | Job |
@@ -52,7 +54,7 @@ From a Mac, with [cargo-zigbuild](https://github.com/rust-cross/cargo-zigbuild):
 | `src/tuner.rs` | When to change, undo, test and give advice |
 | `src/engine.rs` | Background work |
 | `src/capture.c` | Gets the screen from Windows |
-| `src/sight.rs` | Measures pictures: turning, hit markers, targets |
+| `src/sight.rs` | Measures pictures: turning, hit markers, kill badges |
 | `src/watch.rs` | Works out how each shot went |
 | `src/driver.rs` | Talks to Raw Accel |
 | `src/windows.rs` | Mouse listener and other Windows calls |
