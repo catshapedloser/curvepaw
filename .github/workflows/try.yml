@@ -1,0 +1,27 @@
+name: Try on Windows
+on: { push: { branches: [windows-test] } }
+permissions: { contents: write }
+jobs:
+  try:
+    strategy:
+      fail-fast: false
+      matrix: { os: [windows-2025, windows-11-arm] }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - shell: pwsh
+        continue-on-error: true
+        run: |
+          mkdir r | Out-Null
+          Start-Process dist\CurvePaw.exe -ArgumentList "--doctor","--report","r\no-graphics.txt" -Wait
+          Get-Content r\no-graphics.txt
+          ./tests/software-graphics.ps1
+      - shell: pwsh
+        run: ./tests/windows.ps1 -Exe dist\CurvePaw.exe -Out r
+      - if: always()
+        shell: bash
+        run: |
+          cd r && git init -q -b results && git add . 
+          git -c user.name=test -c user.email=test@users.noreply.github.com commit -qm "Results"
+          git push -qf "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}" results:results-${{ matrix.os }}
