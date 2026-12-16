@@ -126,7 +126,15 @@ Shot "last-question"
 ClickAt 180 518
 Start-Sleep 2
 Shot "finish"
-if ($arm) { foreach ($i in 1..3) { Start-Sleep 5; Shot "finish-later" } }
+# Windows 11 asks about the taskbar in the bottom right corner. Say Yes. Server never asks.
+if ($os.ProductType -eq 1) {
+  Start-Sleep 8; Shot "pin"
+  $s = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+  [W]::SetCursorPos($s.Width - 283, $s.Height - 93) | Out-Null; Start-Sleep -Milliseconds 400
+  [W]::mouse_event(2, 0, 0, 0, [IntPtr]::Zero); Start-Sleep -Milliseconds 80; [W]::mouse_event(4, 0, 0, 0, [IntPtr]::Zero)
+  Check "pinned to the taskbar" (WaitFor 20 { Get-ChildItem "$env:APPDATA\Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar" -Filter "*CurvePaw*" })
+  Front | Out-Null; Start-Sleep 3; Shot "pinned"
+}
 Check "questions are saved" (WaitFor 45 { (Get-Content -Raw "$data\profile.json" | ConvertFrom-Json).setup_done })
 Check "starts with Windows" ((Get-ItemProperty "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run").CurvePaw -eq "`"$installed`" --minimized")
 
