@@ -1,0 +1,19 @@
+name: Windows
+on:
+  push: { branches: [main] }
+  pull_request:
+  workflow_dispatch:
+permissions: { contents: read }
+jobs:
+  test:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --release
+      - run: cargo build --release
+      - run: ./tests/software-graphics.ps1
+      - run: ./tests/windows.ps1 -Exe target\release\CurvePaw.exe -Out results
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with: { name: results, path: results }
