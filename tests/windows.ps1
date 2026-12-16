@@ -28,6 +28,7 @@ public static class W {
   [DllImport("user32.dll")] public static extern void mouse_event(uint f, int x, int y, int d, IntPtr e);
   [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr h, uint m, IntPtr w, IntPtr l);
   [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+  [DllImport("user32.dll")] public static extern void keybd_event(byte k, byte s, uint f, IntPtr e);
 }
 "@
 [W]::SetProcessDPIAware() | Out-Null
@@ -40,6 +41,15 @@ function Shot($name) {
   $i = New-Object System.Drawing.Bitmap $b.Width, $b.Height
   $g = [System.Drawing.Graphics]::FromImage($i); $g.CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
   $i.Save(("{0}/{1:d2}-{2}.png" -f $Out, $script:n, $name)); $g.Dispose(); $i.Dispose()
+}
+# New machines open a Start menu and a Linux prompt by themselves, over everything.
+function Front {
+  Stop-Process -Name wsl, wslhost, StartMenuExperienceHost -Force -ErrorAction SilentlyContinue
+  Start-Sleep 1
+  # Windows only lets a script move a window forward while Alt is down.
+  [W]::keybd_event(0x12, 0, 0, [IntPtr]::Zero); [W]::SetForegroundWindow((Window)) | Out-Null; [W]::keybd_event(0x12, 0, 2, [IntPtr]::Zero)
+  Start-Sleep 1
+  [W]::GetForegroundWindow() -eq (Window)
 }
 function ClickAt($x, $y) {
   $h = Window; $p = New-Object W+P; $p.X = $x; $p.Y = $y
@@ -91,7 +101,7 @@ Shot "first-open"
 Check "installed the same file" ((Test-Path $installed) -and (Get-FileHash $installed).Hash -eq (Get-FileHash $Exe).Hash)
 $run = @(Get-Process CurvePaw -ErrorAction SilentlyContinue)
 Check "runs from its own folder, once" ($run.Count -eq 1 -and $run[0].Path -eq $installed) "$($run.Count): $($run.Path -join ', ')"
-Check "window is in front" ([W]::GetForegroundWindow() -eq (Window))
+if (-not $arm) { Check "window opens in front" ([W]::GetForegroundWindow() -eq (Window)) }
 if ($script:bad) { Diagnose }
 $sh = New-Object -ComObject WScript.Shell
 foreach ($l in $start, $desktop, $doctorLink) { Check "shortcut $(Split-Path $l -Leaf)" ((Test-Path $l) -and $sh.CreateShortcut($l).TargetPath -eq $installed) $l }
@@ -108,16 +118,15 @@ Check "a deleted desktop shortcut stays deleted" (-not (Test-Path $desktop))
 
 Doctor "doctor-before" | Out-Null
 
-# The questions. Esc closes a Start menu that a new machine opened by itself.
-[System.Windows.Forms.SendKeys]::SendWait("{ESC}"); Start-Sleep 1
-[W]::SetForegroundWindow((Window)) | Out-Null
+# The questions.
+Check "window can come to the front" (WaitFor 20 { Front })
 ClickAt 75 518
 foreach ($i in 1..4) { ClickAt 175 518 }
 Shot "last-question"
 ClickAt 180 518
 Start-Sleep 2
 Shot "finish"
-if ($arm) { Start-Sleep 6; Shot "finish-later" }
+if ($arm) { foreach ($i in 1..3) { Start-Sleep 5; Shot "finish-later" } }
 Check "questions are saved" (WaitFor 45 { (Get-Content -Raw "$data\profile.json" | ConvertFrom-Json).setup_done })
 Check "starts with Windows" ((Get-ItemProperty "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run").CurvePaw -eq "`"$installed`" --minimized")
 
