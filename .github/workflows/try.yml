@@ -18,7 +18,7 @@ jobs:
           Get-Content r\no-graphics.txt
           ./tests/software-graphics.ps1
       - shell: pwsh
-        run: ./tests/windows.ps1 -Exe dist\CurvePaw.exe -Out r
+        run: ./tests/windows.ps1 -Exe dist\CurvePaw.exe -Out r -Older dist\Older.exe
       - if: always()
         shell: bash
         run: |
