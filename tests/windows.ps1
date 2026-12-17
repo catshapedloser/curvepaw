@@ -44,7 +44,7 @@ function Shot($name) {
 }
 # New machines open a Start menu and a Linux prompt by themselves, over everything.
 function Front {
-  Stop-Process -Name wsl, wslhost, WindowsTerminal, StartMenuExperienceHost -Force -ErrorAction SilentlyContinue
+  Stop-Process -Name wsl, wslhost, StartMenuExperienceHost -Force -ErrorAction SilentlyContinue
   Start-Sleep 1
   # Windows only lets a script move a window forward while Alt is down.
   [W]::keybd_event(0x12, 0, 0, [IntPtr]::Zero); [W]::SetForegroundWindow((Window)) | Out-Null; [W]::keybd_event(0x12, 0, 2, [IntPtr]::Zero)
