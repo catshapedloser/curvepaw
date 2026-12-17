@@ -28,7 +28,7 @@ int main(int argc, char** argv) {
     modifier_settings again; again.prof = m.prof; init_data(again);
     auto& x = reinterpret_cast<lookup&>(again.data.accel_x); auto& y = reinterpret_cast<lookup&>(m.data.accel_x);
     if (x.size != y.size || x.velocity != y.velocity || again.data.rot_direction.x != m.data.rot_direction.x || again.data.rot_direction.y != m.data.rot_direction.y) { printf("precomputed data differs\n"); return 5; }
-    if (!base.default_dev_cfg.set_extra_info || base.default_dev_cfg.disable) return 6;
+    if (base.default_dev_cfg.set_extra_info || base.default_dev_cfg.disable) return 6;
     modifier mod(m); speed_processor sp; sp.init(m.prof.speed_processor_args);
     for (double s = 0.05; s < 300; s *= 1.07) {
         vec2d in = { s * 0.6, s * -0.8 };
