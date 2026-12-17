@@ -2,7 +2,7 @@
 
 A Windows mouse curve editor, written in Rust, that learns how you aim and keeps tuning the curve to you, in Practice and while you play.
 
-**Status:** early version. A script installs, uses, updates and removes it on GitHub's Windows Server 2025 (Intel/AMD) and Windows 11 (ARM) machines. On the first, the curve reached the real Raw Accel driver, started by hand because those machines can't restart. On the second, the taskbar pin worked. It hasn't been tried on a real gaming PC with a game running yet, so please report what you see.
+**Status:** early version. A script installs, uses, updates and removes it on GitHub's Windows Server 2025 (Intel/AMD) and Windows 11 (ARM) machines. On the first, the curve reached the real Raw Accel driver, started by hand because those machines can't restart. On the second, the taskbar pin worked. It is being tried on a first gaming PC now. Version 0.3.0 was running there when clicks stuck, came late or went missing. The cause isn't proven, so 0.4.1 removes the two things it did that could have added to it, and keeps a note of every click that goes wrong. Please report what you see.
 
 ## Install it
 
@@ -10,12 +10,12 @@ A Windows mouse curve editor, written in Rust, that learns how you aim and keeps
 2. Answer six questions and press Finish. It then asks Windows to pin it to your taskbar, installs the Raw Accel mouse driver, and starts with Windows from then on. Say Yes when Windows asks.
 3. Press Restart now. After that, games feel your curve.
 
-Windows may say it doesn't know the app, because it isn't signed. Choose More info, then Run anyway. If you use Custom Curve, set it to a flat line at 1.00, press Apply there, and close it, or the two curves stack.
+Windows may say it doesn't know the app, because it isn't signed. Choose More info, then Run anyway. If you use Custom Curve, set it to a flat line at 1.00, press Apply there, and close it, or the two curves stack. Its driver stays in the mouse's path even when it is closed, so uninstall it if clicks stick or come late.
 
 - **Taskbar:** Windows always shows its own yes or no box for a pin. Older versions don't let apps ask at all. There, right-click CurvePaw on the taskbar and choose Pin to taskbar.
 - **Mouse driver:** [Raw Accel](https://github.com/RawAccelOfficial/rawaccel) is free and signed. CurvePaw gets version 1.7.1 from its own page, checks that it is exactly the file it was tested with, and runs its installer. Intel and AMD PCs only.
 - **Doctor:** if something is wrong, use Help, Doctor, or open CurvePaw Doctor from the Start menu. It checks everything CurvePaw needs and fixes what it can, even when the window won't open.
-- **Update:** open a newer CurvePaw.exe. It replaces the old one and keeps what it learned.
+- **Update:** from 0.4.1 it updates itself, never during a game, and keeps what it learned. Turn that off under Options. Opening a newer CurvePaw.exe works too.
 - **Remove:** Windows Settings, Apps, CurvePaw. The driver stays, and `uninstaller.exe` in `C:\Program Files\Raw Accel driver` removes it.
 
 To run it without installing, use `CurvePaw.exe --portable`.
@@ -26,7 +26,8 @@ After that it runs by itself. Closing the window only minimizes it. Use File, Ex
 
 - **Learns from your mouse.** For each shot it compares how far your first move went with how far it had to go, and learns how short you like to stop.
 - **Watches your game, if you allow it.** It sees hit markers and kill badges like Valorant's, works out how far off you were from the move that fixed it, and spots your real sensitivity, scopes and replays. Shots it can't read stay unknown.
-- **Tunes the curve.** Steps of up to 3%, at least five minutes apart, never in a fight or while you are moving. A change that makes you worse is undone.
+- **Tunes the curve.** Small steps of up to 1%, as often as every 45 seconds while you play, in the moments you aren't moving or shooting. A change that makes you worse is undone.
+- **Finds your game and settings.** It knows Call of Duty (including Modern Warfare 4 and Warzone), Valorant, Counter-Strike 2, Apex, Overwatch, Fortnite and Siege by themselves. It asks Logitech and Razer mice for the DPI they are really set to, whatever software set it, and measures others with a bank card.
 - **Replays your misses.** In Practice it tells you if a slower or faster curve would have hit, or if it wasn't the curve.
 - **Runs fair tests.** Practice switches between your curve and a small variation, target by target, and keeps the variation only if it is clearly better.
 - **Questions your choices.** It tells you when your shots argue against the curve, limit, focus or sensitivity you picked.
@@ -37,8 +38,9 @@ After that it runs by itself. Closing the window only minimizes it. Use File, Ex
 
 - It uses Desktop Duplication, the same Windows feature screen recorders use. It is asked about during setup and has its own switch in Options.
 - It runs only while a window fills the screen and has the mouse, and reads up to 60 pictures a second to see how the view turns. To tell how a shot went, it goes by the game's own hit marker or kill badge.
-- Each picture is measured on your PC and dropped within a second. None are saved or sent. CurvePaw goes online only to get the mouse driver, when you tell it to.
+- Each picture is measured on your PC and dropped within a second. None are saved or sent. CurvePaw goes online only to get the mouse driver, when you tell it to, and to look at its own GitHub page for a new version.
 - It never opens, reads or changes the game, never draws over it, never shows you where anyone is, and never moves the mouse or shoots.
+- In Call of Duty it doesn't look at the screen unless you turn that on. Its anti-cheat looks for cheats that read the screen, and its bans can be permanent. CurvePaw still learns there from the mouse.
 - Nobody can promise how every anti-cheat treats a program that reads the screen. Check your game's rules, and turn watching off if you are unsure. It still learns from the mouse alone.
 
 Everything it learns stays in `%APPDATA%\CurvePaw`.
@@ -68,6 +70,8 @@ To see what it makes of a recording: `cargo run --release --example replay clip.
 | `src/capture.c` | Gets the screen from Windows |
 | `src/sight.rs` | Measures pictures: turning, hit markers, kill badges |
 | `src/watch.rs` | Works out how each shot went |
+| `src/mouse.rs` | Asks the mouse for its DPI |
+| `src/cod.rs` | Reads the sensitivity from Call of Duty's settings |
 | `src/driver.rs` | Talks to Raw Accel |
 | `src/windows.rs` | Mouse listener and other Windows calls |
 | `src/install.rs` | Installing, shortcuts, taskbar pin, mouse driver |
