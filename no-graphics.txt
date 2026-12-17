@@ -1,0 +1,16 @@
+CurvePaw 0.4.1 doctor
+OK    Windows 11 (build 26100)
+NOTE  This copy isn't installed
+      Open CurvePaw.exe normally and it installs itself.
+FIX   Your graphics driver is missing or too old
+      The window may not open. Install the newest driver from NVIDIA, AMD or Intel. (GDI Generic 1.1.0)
+FIX   The Raw Accel driver isn't installed
+      Games can only feel your curve through this free, signed driver. Windows asks for permission, then it needs one restart.
+FIX   Windows pointer acceleration is on
+      It adds a second curve on the desktop and in some older games.
+NOTE  Your mouse doesn't tell its DPI
+      Logitech and Razer mice do, unless they are asleep. For others, use Measure it in Options, Mouse and game.
+OK    It can see the screen
+NOTE  No profile yet
+      Open CurvePaw and answer the questions once.
+Taskbar pin: by hand, only approved apps (0)

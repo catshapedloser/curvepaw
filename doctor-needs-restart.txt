@@ -1,0 +1,14 @@
+CurvePaw 0.4.1 doctor
+OK    Windows 11 (build 26100)
+OK    CurvePaw is installed
+OK    It starts with Windows
+OK    Graphics: llvmpipe (LLVM 23.1.6, 256 bits)
+FIX   Restart your PC to finish
+      The Raw Accel driver is in place and starts with the next restart. Use Restart, not Shut down.
+FIX   Windows pointer acceleration is on
+      It adds a second curve on the desktop and in some older games.
+NOTE  Your mouse doesn't tell its DPI
+      Logitech and Razer mice do, unless they are asleep. For others, use Measure it in Options, Mouse and game.
+OK    It can see the screen
+OK    Your profile is fine, 0 moves learned
+Taskbar pin: by hand, only approved apps (0)
