@@ -217,6 +217,8 @@ Check "what it learned is kept" (Test-Path "$data\profile.json")
 
 # An older build updates itself to the one published on GitHub, for real.
 if ($Older) {
+  # Versions up to 0.3.0 don't know Call of Duty, and this can land on one.
+  Get-ChildItem "$data\profile*.json" | ForEach-Object { Set-Content $_ ((Get-Content -Raw $_) -replace '"CallOfDuty"', '"Other"') -NoNewline }
   Open (Resolve-Path $Older).Path | Out-Null
   Check "the older one opens" (WaitFor 30 { (Window) -ne [IntPtr]::Zero }); Start-Sleep 3
   $was = (Get-FileHash $installed).Hash; $v = (Get-ItemProperty $entry).DisplayVersion
