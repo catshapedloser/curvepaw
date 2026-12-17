@@ -1,0 +1,71 @@
+Microsoft Windows 11 Enterprise 10.0.26200.10251 ARM64, admin: True
+PASS  the download finishes by itself 
+PASS  its window opens 
+PASS  installed the same file 
+PASS  runs from its own folder, once 1: C:\Users\runneradmin\AppData\Local\Programs\CurvePaw\CurvePaw.exe
+PASS  shortcut CurvePaw.lnk C:\Users\runneradmin\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\CurvePaw.lnk
+PASS  shortcut CurvePaw.lnk C:\Users\runneradmin\Desktop\CurvePaw.lnk
+PASS  shortcut CurvePaw Doctor.lnk C:\Users\runneradmin\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\CurvePaw Doctor.lnk
+PASS  taskbar id on the shortcut CurvePaw.CurvePaw
+PASS  listed in Windows' app list 0.4.1
+PASS  no download mark on the installed copy 
+PASS  opening it again keeps one copy 
+PASS  a deleted desktop shortcut stays deleted 
+--- doctor: doctor-before
+CurvePaw 0.4.1 doctor
+NOTE  This PC has an ARM processor
+      Practice works. Raw Accel's driver download doesn't support ARM, so games can't feel the curve.
+OK    CurvePaw is installed
+NOTE  It doesn't start with Windows
+      After a restart your curve is off until you open CurvePaw.
+OK    Graphics: softpipe
+FIX   Windows pointer acceleration is on
+      It adds a second curve on the desktop and in some older games.
+NOTE  Your mouse doesn't tell its DPI
+      Logitech and Razer mice do, unless they are asleep. For others, use Measure it in Options, Mouse and game.
+OK    It can see the screen
+NOTE  No profile yet
+      Open CurvePaw and answer the questions once.
+Taskbar pin: can ask, allowed now: false
+---
+PASS  window can come to the front 
+PASS  pinned to the taskbar 
+PASS  questions are saved 
+PASS  starts with Windows 
+PASS  starts out on another game Valorant
+FAIL  finds Call of Duty by itself Valorant
+FAIL  takes the sensitivity from its settings 0.4
+PASS  doesn't watch its screen unless told to 
+--- doctor: doctor-after-game
+CurvePaw 0.4.1 doctor
+NOTE  This PC has an ARM processor
+      Practice works. Raw Accel's driver download doesn't support ARM, so games can't feel the curve.
+OK    CurvePaw is installed
+OK    It starts with Windows
+OK    Graphics: softpipe
+FIX   Windows pointer acceleration is on
+      It adds a second curve on the desktop and in some older games.
+NOTE  Your mouse doesn't tell its DPI
+      Logitech and Razer mice do, unless they are asleep. For others, use Measure it in Options, Mouse and game.
+OK    It can see the screen
+OK    Your profile is fine, 0 moves learned
+Taskbar pin: can ask, allowed now: false
+---
+PASS  the doctor looks at the mouse's DPI 
+PASS  no button stayed held 
+PASS  closing the window keeps it learning 
+PASS  opening it brings the window back 
+PASS  the doctor shows a message 
+PASS  the doctor puts the Start menu entry back 
+PASS  it can read the list of new versions 0
+PASS  an update replaces the running copy 
+PASS  the profile survives an update 
+memory in use: 264 MB
+PASS  everything is removed 
+PASS  it no longer starts with Windows 
+PASS  what it learned is kept 
+PASS  the older one opens 
+PASS  it finds and starts the new version 2
+PASS  it updates itself and opens again 0.2.9 to 0.3.0, 849A5AD97F89F67DADAD0B3757179181A8CACB3B72F7AE40D4BB29B43075B48E
+PASS  the profile survives that too 
+2 failed
