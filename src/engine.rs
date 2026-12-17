@@ -4,6 +4,8 @@
 
 use crate::curve::Curve;
 use crate::driver::{self, Problem};
+use crate::clicks::Fault;
+use crate::mouse::{self, Reading};
 use crate::learn::{Evidence, Source, Splitter, Stroke, V2, judge_chain, judge_seen, len, total};
 use crate::rewards::Grade;
 use crate::skills::usual_ms;
@@ -19,20 +21,19 @@ use std::time::{Duration, Instant};
 const NEW_AIM_MS: f64 = 350.0;
 /// Longest hold still before a shot for the move before it to count.
 const LONGEST_HOLD_MS: f64 = 800.0;
-/// Time for the hand to settle into a change before the next one.
-const BETWEEN_CHANGES: Duration = Duration::from_secs(300);
+/// Steps are too small to feel, so they can follow each other closely.
+const BETWEEN_CHANGES: Duration = Duration::from_secs(45);
 /// Quiet needed before a change: no shots for this long.
-const AFTER_A_FIGHT: Duration = Duration::from_secs(4);
+const AFTER_A_FIGHT: Duration = Duration::from_millis(2500);
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MouseEvent {
     pub t_ms: f64,
-    /// Dots straight from the mouse.
+    /// Dots straight from the mouse. When `curved`, the engine works them out.
     pub raw: V2,
     /// Dots after the driver's curve.
     pub out: V2,
-    /// True when the driver changed this movement, so `raw` and `out` differ for
-    /// real. False means no curve reached it.
+    /// True when the driver's curve changed this movement.
     pub curved: bool,
     pub left: Option<bool>,
 }
@@ -46,6 +47,40 @@ pub enum DriverState {
     Off(Problem),
 }
 
+/// Works out how fast the hand moved from how fast the pointer did. The curve
+/// in between is known, so nothing has to be added to the mouse's own packets.
+#[derive(Default)]
+struct Uncurve {
+    last: f64,
+    /// Speed after the curve and before it, in dots per millisecond.
+    out: f64,
+    hand: f64,
+}
+
+impl Uncurve {
+    fn undo(&mut self, t: f64, out: V2, curve: &Curve) -> V2 {
+        // Long enough to see a speed in slow movement, short enough for a flick.
+        const MEMORY_MS: f64 = 6.0;
+        if out == [0.0; 2] {
+            return out;
+        }
+        let gap = (t - self.last).max(0.0);
+        self.last = t;
+        if gap > 60.0 {
+            // A new move. Slow until it shows otherwise.
+            (self.out, self.hand) = (0.0, 0.1);
+        }
+        let keep = (-gap / MEMORY_MS).exp();
+        self.out = self.out * keep + len(out) / MEMORY_MS;
+        // Closes in on the hand speed that gives this pointer speed.
+        for _ in 0..6 {
+            self.hand = (self.hand.max(1e-3) * self.out / curve.eval(self.hand)).sqrt();
+        }
+        let g = curve.eval(self.hand);
+        [out[0] / g, out[1] / g]
+    }
+}
+
 pub struct Engine {
     pub profile: Profile,
     pub driver: DriverState,
@@ -55,12 +90,13 @@ pub struct Engine {
     pub shown_speed: f64,
     /// True while a game has the mouse.
     pub in_game: bool,
-    practice: bool,
+    pub practice: bool,
     /// Which curve the current practice target uses: 1 is the one being tested.
     side: usize,
     /// View movement the practice screen hasn't used yet.
     turned: V2,
     splitter: Splitter,
+    before: Uncurve,
     chain: Vec<Stroke>,
     held: bool,
     last_t: f64,
@@ -79,6 +115,16 @@ pub struct Engine {
 
     // Watching the game.
     front: Option<Front>,
+    /// The game in front, when it is one I know.
+    pub playing: Option<Game>,
+    /// The sensitivity was read from the game's own settings.
+    pub sens_found: Option<f64>,
+    /// What the mouse last said about itself.
+    pub mouse: Option<Reading>,
+    /// Measuring with a bank card: sideways counts since the button went down.
+    pub measuring: Option<f64>,
+    /// The DPI that gave, until the window has shown it.
+    pub measured: Option<f64>,
     watching: bool,
     pub view: View,
     pub watch_note: Option<String>,
@@ -116,6 +162,7 @@ impl Engine {
             side: 0,
             turned: [0.0; 2],
             splitter: Splitter::default(),
+            before: Uncurve::default(),
             chain: vec![],
             held: false,
             last_t: 0.0,
@@ -129,6 +176,11 @@ impl Engine {
             dir,
             clock: Instant::now(),
             front: None,
+            playing: None,
+            sens_found: None,
+            measured: None,
+            mouse: None,
+            measuring: None,
             watching: false,
             view: View::default(),
             watch_note: None,
@@ -145,6 +197,73 @@ impl Engine {
         self.splitter.set_dpi(p.dpi);
         self.profile.prefs = p;
         self.dirty = true;
+    }
+
+    /// The DPI it is set to right now, whoever set it.
+    pub fn mouse_says(&mut self, r: Option<Reading>) {
+        if let Some(r) = r {
+            self.use_dpi(r.dpi);
+            self.mouse = Some(r);
+        }
+    }
+
+    fn use_dpi(&mut self, dpi: f64) {
+        let was = self.profile.prefs.dpi;
+        if (dpi - was).abs() < 1.0 {
+            return;
+        }
+        self.profile.prefs.dpi = dpi;
+        self.splitter.set_dpi(dpi);
+        self.chain.clear();
+        self.profile.dpi_changed(was);
+        self.dirty = true;
+    }
+
+    /// Writes down a button that stayed held, for the doctor. On its own thread,
+    /// so the mouse never waits for the disk.
+    pub fn click_fault(&mut self, button: usize, fault: Fault) {
+        let since = |t: Instant| t.elapsed().as_secs_f64();
+        let line = format!(
+            "{} v{}: {} button {}, {}, {}, {:.1} s after the last curve change\n",
+            crate::tuner::unix_now(),
+            env!("CARGO_PKG_VERSION"),
+            crate::clicks::NAMES[button.min(4)],
+            fault.name(),
+            if self.in_game { "in a game" } else { "outside games" },
+            if self.watching { "watching the screen" } else { "not watching" },
+            since(self.last_change),
+        );
+        let path = self.dir.join("clicks.log");
+        std::thread::spawn(move || {
+            use std::io::Write;
+            if std::fs::metadata(&path).map_or(0, |m| m.len()) < 200_000
+                && let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path)
+            {
+                f.write_all(line.as_bytes()).ok();
+            }
+        });
+    }
+
+    /// Starts or stops measuring the DPI by hand.
+    pub fn measure(&mut self, on: bool) {
+        self.measuring = on.then_some(0.0);
+    }
+
+    fn measure_step(&mut self, ev: &MouseEvent) {
+        let Some(far) = &mut self.measuring else { return };
+        if ev.left == Some(true) {
+            *far = 0.0;
+        } else if self.held {
+            *far += ev.raw[0];
+        }
+        if ev.left == Some(false) {
+            // A plain click measures nothing and leaves it waiting.
+            if let Some(dpi) = mouse::from_card(*far) {
+                self.measuring = None;
+                self.measured = Some(dpi);
+                self.use_dpi(dpi);
+            }
+        }
     }
 
     pub fn now_ms(&self) -> f64 {
@@ -178,15 +297,19 @@ impl Engine {
     }
 
     pub fn on_mouse(&mut self, mut ev: MouseEvent) {
+        if ev.curved {
+            ev.raw = self.before.undo(ev.t_ms, ev.out, &self.profile.active);
+        }
+        self.measure_step(&ev);
         if ev.raw != [0.0; 2] || ev.out != [0.0; 2] {
             let dt = (ev.t_ms - self.last_t).clamp(0.0625, 100.0);
             self.last_t = ev.t_ms;
-            if self.practice {
-                // Practice applies the curve itself, from the raw counts, so it
-                // works without the driver and can switch curves in an instant.
+            if self.practice && !(ev.curved && self.side == 0) {
+                // Practice applies the curve itself when the driver hasn't, so it
+                // works without one and can switch curves in an instant.
                 let g = self.curve().eval(len(ev.raw) / dt);
                 ev.out = [ev.raw[0] * g, ev.raw[1] * g];
-            } else if !ev.curved {
+            } else if !self.practice && !ev.curved {
                 ev.out = ev.raw;
             }
             if self.practice {
@@ -291,7 +414,7 @@ impl Engine {
     /// What to watch now, if anything.
     pub fn to_watch(&self) -> Option<Front> {
         let p = &self.profile;
-        (p.setup_done && p.prefs.watch && p.prefs.learn_in_games && self.in_game && !self.practice && self.driver == DriverState::Live)
+        (p.setup_done && p.prefs.may_watch(self.playing) && self.in_game && !self.practice && self.driver == DriverState::Live)
             .then(|| self.front.clone())
             .flatten()
             .filter(|f| f.fills)
@@ -307,6 +430,12 @@ impl Engine {
     pub fn watch_failed(&mut self, code: i32) {
         self.watch_note = Some(format!("Windows wouldn't share the screen (error {code:#x}), so I'm learning from the mouse alone."));
         self.stopped_watching();
+    }
+
+    /// The graphics card has no room to spare next to this game.
+    pub fn watch_busy(&mut self) {
+        self.stopped_watching();
+        self.watch_note = Some("Your graphics card is busy with the game, so I stopped watching for five minutes and only use the mouse.".into());
     }
 
     pub fn stopped_watching(&mut self) {
@@ -396,6 +525,11 @@ impl Engine {
     /// Corrects the in-game sensitivity when the screen shows a different one.
     fn check_sensitivity(&mut self) {
         let p = &mut self.profile.prefs;
+        // Call of Duty's view is as wide as the player sets it, so the picture
+        // can't tell. Its settings file can.
+        if p.game == Game::CallOfDuty {
+            return;
+        }
         let Some(seen) = self.view.degrees_per_count(p.game.fov()) else { return };
         let off = (seen / p.degrees_per_count()).ln().abs();
         // Small differences are measuring error.
@@ -409,13 +543,16 @@ impl Engine {
 
     /// Which window has the screen, and whether a game has the mouse.
     pub fn set_front(&mut self, front: Option<Front>, hidden: bool) {
-        let game = front.as_ref().and_then(|f| Game::from_title(&f.title));
+        let game = front.as_ref().and_then(|f| Game::from_window(&f.title, &f.exe)).filter(|_| front.as_ref().is_some_and(|f| !f.ours));
         let gaming = hidden && front.as_ref().is_some_and(|f| !f.ours && (f.fills || game.is_some()));
         if gaming != self.in_game {
             self.in_game = gaming;
             self.chain.clear();
         }
-        if gaming
+        // A program's own name is certain, so its menus count too. A title isn't:
+        // a web page about a game has the same one.
+        let certain = front.as_ref().is_some_and(|f| crate::tuner::is_cod(&f.exe));
+        if (gaming || certain)
             && let Some(g) = game
             && g != self.profile.prefs.game
         {
@@ -423,6 +560,7 @@ impl Engine {
             self.matches = 0;
             self.dirty = true;
         }
+        self.playing = game;
         self.front = front;
     }
 
@@ -549,7 +687,7 @@ impl Engine {
         }
         // Never in a fight or in the middle of a movement, and spaced out enough
         // for the hand to settle into each step.
-        let quiet = !self.held && self.last_shot.elapsed() > AFTER_A_FIGHT && self.splitter.still_ms() > 1500.0;
+        let quiet = !self.held && self.last_shot.elapsed() > AFTER_A_FIGHT && self.splitter.still_ms() > 400.0;
         if !quiet || self.last_change.elapsed() < BETWEEN_CHANGES || self.suggestion.is_some() || p.evidence() == self.looked_at {
             return None;
         }
@@ -812,7 +950,9 @@ pub fn start(shared: &Shared) {
         }
     });
     crate::windows::listen(shared.clone());
+    keep_settings_right(shared.clone());
     crate::watch::start(shared.clone());
+    crate::update::start(shared.clone());
     let s = shared.clone();
     std::thread::spawn(move || {
         let mut saved = Instant::now();
@@ -837,6 +977,42 @@ pub fn start(shared: &Shared) {
                     e.save_error = result.err().map(|why| why.to_string());
                 }
             }
+        }
+    });
+}
+
+/// Keeps the DPI and the in-game sensitivity what they really are, whatever
+/// program or menu they were changed in. Rests during a game, so the mouse has
+/// nothing to do but aim.
+fn keep_settings_right(shared: Shared) {
+    std::thread::spawn(move || {
+        crate::windows::run_quietly();
+        loop {
+            let (busy, game) = {
+                let e = lock(&shared);
+                (e.in_game || e.practice, e.profile.prefs.game)
+            };
+            if !busy {
+                let (said, can_ask) = (mouse::read(), mouse::can_ask());
+                let sens = (game == Game::CallOfDuty).then(|| crate::cod::find_sensitivity(&crate::cod::folders())).flatten();
+                let mut e = lock(&shared);
+                e.mouse_says(said);
+                if !can_ask {
+                    // Another mouse now, of a kind that keeps it to itself.
+                    e.mouse = None;
+                }
+                if let Some(s) = sens
+                    && e.profile.prefs.game == game
+                    && (s - e.profile.prefs.game_sens).abs() > 1e-4
+                {
+                    e.profile.prefs.set_sens(s);
+                    e.dirty = true;
+                }
+                e.sens_found = sens;
+            }
+            // The first packet says which mouse it is, so look again soon.
+            let known = lock(&shared).mouse.is_some();
+            std::thread::sleep(Duration::from_secs(if known { 20 } else { 3 }));
         }
     });
 }
@@ -934,6 +1110,7 @@ pub struct Replay {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::curve::Preset;
 
     fn temp(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("curvepaw-{name}-{}", std::process::id()));
@@ -1111,7 +1288,7 @@ mod tests {
     #[test]
     fn games_are_known_by_their_windows() {
         let mut e = watched();
-        let f = |title: &str, fills, ours| Some(Front { title: title.into(), monitor: 1, fills, ours });
+        let f = |title: &str, fills, ours| Some(Front { title: title.into(), exe: String::new(), monitor: 1, fills, ours });
         e.set_front(f("Counter-Strike 2", true, false), true);
         assert!(e.in_game && e.profile.prefs.game == Game::CounterStrike);
         e.set_front(f("Notes", false, false), true);
@@ -1120,6 +1297,75 @@ mod tests {
         assert!(e.in_game && e.profile.prefs.game == Game::CounterStrike);
         e.set_front(f("CurvePaw", true, true), true);
         assert!(!e.in_game);
+    }
+
+    #[test]
+    fn call_of_duty_is_found_by_its_program_and_left_alone() {
+        let mut e = watched();
+        let f = |exe: &str| Some(Front { title: "Anything".into(), exe: exe.into(), monitor: 1, fills: true, ours: false });
+        for exe in ["cod.exe", "COD26-COD.exe", "sp26-cod.exe", "cod25-cod.exe"] {
+            e.set_front(f("notes.exe"), false);
+            e.profile.prefs.play(Game::Valorant);
+            e.set_front(f(exe), true);
+            assert!(e.in_game && e.profile.prefs.game == Game::CallOfDuty, "{exe}");
+            // No pictures unless they said so, but the mouse still teaches.
+            assert!(e.to_watch().is_none() && e.learning());
+        }
+        // Its menus count too, though nothing there is learned as aim.
+        e.set_front(f("notes.exe"), false);
+        e.profile.prefs.play(Game::Valorant);
+        e.set_front(f("cod.exe"), false);
+        assert!(!e.in_game && e.profile.prefs.game == Game::CallOfDuty);
+        e.set_front(f("cod.exe"), true);
+        for exe in ["codex.exe", "code.exe", "cod26-cod.exe.txt", "xcod-cod.exe"] {
+            assert_eq!(Game::from_window("Anything", exe), None, "{exe}");
+        }
+        assert_eq!(Game::from_window("Call of Duty\u{ae} HQ", ""), Some(Game::CallOfDuty));
+        e.profile.prefs.watch_strict = true;
+        assert!(e.to_watch().is_some());
+    }
+
+    #[test]
+    fn hand_speed_is_worked_out_from_the_pointer() {
+        let curve = Preset::SlowThenFast.curve();
+        // A flick that speeds up and slows down, through a driver that keeps the
+        // part of a dot it couldn't send.
+        for (hz, dist) in [(1000.0, 60.0), (1000.0, 900.0), (4000.0, 900.0)] {
+            let mut u = Uncurve::default();
+            let (mut t, mut left, mut sent, mut hand, mut found) = (1000.0, 0.0, 0.0, 0.0, 0.0);
+            let n = (0.15 * hz) as usize;
+            for i in 0..n {
+                t += 1000.0 / hz;
+                let x = (i + 1) as f64 / n as f64;
+                let want = (dist * x * x * (3.0 - 2.0 * x)).round();
+                let raw = want - sent;
+                sent = want;
+                let moved = raw * curve.eval(raw * hz / 1000.0) + left;
+                let out = moved.trunc();
+                left = moved - out;
+                hand += raw;
+                found += u.undo(t, [out, 0.0], &curve)[0];
+            }
+            assert!((found / hand - 1.0).abs() < 0.08, "{hz} {dist}: {found:.0} for {hand:.0}");
+        }
+    }
+
+    #[test]
+    fn the_mouse_decides_its_own_dpi() {
+        let mut e = watched();
+        e.mouse_says(Some(Reading { dpi: 1600.0, brand: "Logitech" }));
+        assert_eq!(e.profile.prefs.dpi, 1600.0);
+        // Asleep: keep what it said.
+        e.mouse_says(None);
+        assert!(e.profile.prefs.dpi == 1600.0 && e.mouse.is_some());
+        // By hand, with a card: 800 DPI is 2696 counts.
+        e.measure(true);
+        let go = |e: &mut Engine, t, x, left| e.on_mouse(MouseEvent { t_ms: t, raw: [x, 0.0], out: [x, 0.0], left, ..Default::default() });
+        go(&mut e, 1.0, 500.0, None);
+        go(&mut e, 2.0, 0.0, Some(true));
+        (0..10).for_each(|i| go(&mut e, 3.0 + f64::from(i), 270.0, None));
+        go(&mut e, 20.0, 0.0, Some(false));
+        assert!(e.profile.prefs.dpi == 800.0 && e.measuring.is_none());
     }
 }
 

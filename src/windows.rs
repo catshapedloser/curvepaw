@@ -8,6 +8,8 @@
 #[derive(Clone, Debug, PartialEq)]
 pub struct Front {
     pub title: String,
+    /// File name of the program, such as `cod.exe`. Empty when Windows doesn't say.
+    pub exe: String,
     /// Windows' handle for the monitor it is on.
     pub monitor: isize,
     /// It covers that whole monitor.
@@ -22,6 +24,7 @@ pub use imp::*;
 #[cfg(windows)]
 mod imp {
     use super::Front;
+    use crate::clicks::Buttons;
     use crate::engine::{DriverState, Engine, MouseEvent, Shared, lock};
     use std::cell::RefCell;
     use std::mem::{size_of, size_of_val, zeroed};
@@ -33,6 +36,7 @@ mod imp {
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::System::Registry::*;
     use windows_sys::Win32::System::Threading::*;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
     use windows_sys::Win32::UI::Input::*;
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -42,6 +46,9 @@ mod imp {
 
     thread_local! {
         static TARGET: RefCell<Option<Shared>> = const { RefCell::new(None) };
+        static PRESSED: RefCell<Buttons> = RefCell::new(Buttons::default());
+        /// The last two times packets were picked up.
+        static LOOKED: std::cell::Cell<(f64, f64)> = const { std::cell::Cell::new((0.0, 0.0)) };
     }
 
     const MOUSE: RAWINPUTDEVICE = RAWINPUTDEVICE { usUsagePage: 1, usUsage: 2, dwFlags: RIDEV_INPUTSINK, hwndTarget: null_mut() };
@@ -78,10 +85,11 @@ mod imp {
                     ask_for_mouse(hwnd);
                 }
                 // SAFETY: waits for a message, with no handles to wait on.
-                unsafe { MsgWaitForMultipleObjectsEx(0, null(), 3000, QS_ALLINPUT, MWMO_INPUTAVAILABLE) };
+                unsafe { MsgWaitForMultipleObjectsEx(0, null(), if PRESSED.with(|b| b.borrow().waiting()) { 60 } else { 3000 }, QS_ALLINPUT, MWMO_INPUTAVAILABLE) };
                 std::thread::sleep(Duration::from_millis(2));
                 take_packets(&mut buf, &mut batch);
                 let now = clock.elapsed().as_secs_f64() * 1000.0;
+                LOOKED.set((LOOKED.get().1, now));
                 if !batch.is_empty() {
                     // They came in one after another since the last look.
                     let each = (now - last).clamp(0.0, 2.5) / batch.len() as f64;
@@ -99,6 +107,12 @@ mod imp {
                     }
                     batch.clear();
                     last = now;
+                }
+                // SAFETY: only asks whether a button is down.
+                let held = |b: usize| unsafe { GetAsyncKeyState([1, 2, 4, 5, 6][b]) } < 0;
+                let wrong = PRESSED.with(|b| b.borrow_mut().compare(now, held));
+                if let Some((b, fault)) = wrong {
+                    lock(&shared).click_fault(b, fault);
                 }
                 // SAFETY: the usual message loop, without waiting.
                 unsafe {
@@ -132,6 +146,14 @@ mod imp {
         r.header.dwType == RIM_TYPEMOUSE && !r.header.hDevice.is_null()
     }
 
+    /// The mouse that sent the latest packet.
+    static HAND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+    pub(crate) fn hand() -> Option<windows_sys::Win32::Foundation::HANDLE> {
+        let h = HAND.load(std::sync::atomic::Ordering::Relaxed);
+        (h != 0).then_some(h as _)
+    }
+
     fn take_packets(buf: &mut [u64], out: &mut Vec<RAWMOUSE>) {
         loop {
             let mut size = size_of_val(buf) as u32;
@@ -151,6 +173,7 @@ mod imp {
                 // steps, and any bit pattern is a valid RAWINPUT.
                 let r = unsafe { &*start.add(at).cast::<RAWINPUT>() };
                 if from_hand(r) {
+                    HAND.store(r.header.hDevice as isize, std::sync::atomic::Ordering::Relaxed);
                     // SAFETY: checked to be a mouse packet.
                     out.push(unsafe { r.data.mouse });
                 }
@@ -196,6 +219,17 @@ mod imp {
 
     fn on_mouse(e: &mut Engine, m: &RAWMOUSE, t_ms: f64) {
         const ABSOLUTE: u16 = 1; // tablets and remote desktop
+        // Here, where every packet passes, so no release is missed.
+        // SAFETY: both views of this union are plain integers.
+        let f = u32::from(unsafe { m.Anonymous.Anonymous.usButtonFlags });
+        let when = (LOOKED.get().0, t_ms.max(LOOKED.get().1));
+        for (b, (down, up)) in BUTTONS.iter().enumerate() {
+            if f & (down | up) != 0
+                && let Some(fault) = PRESSED.with(|p| p.borrow_mut().packet(when, b, f & down != 0, f & up != 0))
+            {
+                e.click_fault(b, fault);
+            }
+        }
         if m.usFlags & ABSOLUTE != 0 {
             return;
         }
@@ -204,12 +238,10 @@ mod imp {
         let (down, up) = BUTTONS[usize::from(e.profile.prefs.fire).min(4)];
         let (down, up) = (buttons & down != 0, buttons & up != 0);
         let out = [f64::from(m.lLastX), f64::from(m.lLastY)];
-        // The driver passes the original counts along in the spare field.
-        let x = m.ulExtraInformation;
-        let curved = matches!(e.driver, DriverState::Live | DriverState::Sending) && x != 0;
-        let raw = if curved { [f64::from(x as u16 as i16), f64::from((x >> 16) as u16 as i16)] } else { out };
+        // The engine works out what the hand did from the curve in the driver.
+        let curved = matches!(e.driver, DriverState::Live | DriverState::Sending);
         let left = if down { Some(true) } else if up { Some(false) } else { None };
-        e.on_mouse(MouseEvent { t_ms, raw, out, curved, left });
+        e.on_mouse(MouseEvent { t_ms, raw: out, out, curved, left });
         // A very quick click can arrive as one packet.
         if down && up {
             e.on_mouse(MouseEvent { t_ms, left: Some(false), ..Default::default() });
@@ -250,7 +282,72 @@ mod imp {
                 && r.top <= info.rcMonitor.top
                 && r.right >= info.rcMonitor.right
                 && r.bottom >= info.rcMonitor.bottom;
-            Some(Front { title: String::from_utf16_lossy(&text[..n]), monitor: monitor as isize, fills, ours: pid == GetCurrentProcessId() })
+            Some(Front { title: String::from_utf16_lossy(&text[..n]), exe: exe_of(pid), monitor: monitor as isize, fills, ours: pid == GetCurrentProcessId() })
+        }
+    }
+
+    /// The program's file name from Windows' own list of what is running, the one
+    /// Task Manager shows. The program itself is never opened, so an anti-cheat
+    /// has nothing to object to. Remembered until another window comes forward.
+    fn exe_of(pid: u32) -> String {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
+        thread_local! {
+            static LAST: RefCell<(u32, String)> = const { RefCell::new((0, String::new())) };
+        }
+        if let Some(known) = LAST.with(|l| (l.borrow().0 == pid).then(|| l.borrow().1.clone())) {
+            return known;
+        }
+        let mut name = String::new();
+        // SAFETY: the entry's size is set as required, and the list is closed once.
+        unsafe {
+            let list = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if list == INVALID_HANDLE_VALUE {
+                return name;
+            }
+            let mut p: PROCESSENTRY32W = zeroed();
+            p.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+            let mut more = Process32FirstW(list, &mut p) != 0;
+            while more {
+                if p.th32ProcessID == pid {
+                    let n = p.szExeFile.iter().position(|c| *c == 0).unwrap_or(p.szExeFile.len());
+                    name = String::from_utf16_lossy(&p.szExeFile[..n]);
+                    break;
+                }
+                more = Process32NextW(list, &mut p) != 0;
+            }
+            CloseHandle(list);
+        }
+        LAST.with(|l| *l.borrow_mut() = (pid, name.clone()));
+        name
+    }
+
+    /// A game with a strict anti-cheat is open, even in the background, or this
+    /// app's own window is in front.
+    pub fn in_use() -> bool {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
+        // SAFETY: the entry's size is set as required, and the list is closed once.
+        unsafe {
+            let mut front = 0;
+            GetWindowThreadProcessId(GetForegroundWindow(), &mut front);
+            if front == std::process::id() {
+                return true;
+            }
+            let list = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if list == INVALID_HANDLE_VALUE {
+                return true;
+            }
+            let mut p: PROCESSENTRY32W = zeroed();
+            p.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+            let (mut more, mut found) = (Process32FirstW(list, &mut p) != 0, false);
+            while more && !found {
+                let n = p.szExeFile.iter().position(|c| *c == 0).unwrap_or(p.szExeFile.len());
+                found = crate::tuner::is_cod(&String::from_utf16_lossy(&p.szExeFile[..n]));
+                more = Process32NextW(list, &mut p) != 0;
+            }
+            CloseHandle(list);
+            found
         }
     }
 
@@ -471,6 +568,9 @@ mod other {
     }
     pub fn front() -> Option<super::Front> {
         None
+    }
+    pub fn in_use() -> bool {
+        false
     }
     pub fn run_quietly() {}
     pub fn repair_startup() {}

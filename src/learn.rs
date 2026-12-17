@@ -425,18 +425,40 @@ pub fn total(chain: &[Stroke]) -> V2 {
 /// corrections after it depend on what the person saw, and scoring them too
 /// would count one shot several times.
 pub fn judge_chain(chain: &[Stroke], dpi: f64, out: &mut Vec<Evidence>) {
-    // One move has nothing to be compared with, and a long run is looking
-    // around or following someone.
-    let [first, second, ..] = chain else { return };
-    let last = &chain[chain.len() - 1];
-    if chain.len() > 5 || last.at + last.ms - first.at > 1500.0 {
+    let aim = last_aim(chain);
+    let cut = aim.len() < chain.len();
+    // One move has nothing to be compared with.
+    let [first, second, ..] = aim else { return };
+    let (one, two) = (len(first.out), len(second.out));
+    // Carrying on the same way with another big move is a turn in stages. Out of
+    // a longer run, a big move any way is someone else to aim at.
+    if two > 0.5 * one && (cut || dot(first.out, second.out) > 0.0) {
         return;
     }
-    // Carrying on the same way with another big move is a turn in stages.
-    if dot(first.out, second.out) > 0.0 && len(second.out) > 0.5 * len(first.out) {
-        return;
+    let e = first.judge(total(aim), Source::Game, dpi).filter(|e| (0.6..=1.6).contains(&e.landed));
+    out.extend(e.map(|e| Evidence { trust: if cut { 0.6 } else { 1.0 }, ..e }));
+}
+
+/// In a fight the hand hardly rests between following someone and the shot. The
+/// last flick and its corrections are the aim, so a long run is cut to those.
+fn last_aim(chain: &[Stroke]) -> &[Stroke] {
+    const MOST: usize = 5;
+    const LONGEST_MS: f64 = 1500.0;
+    let Some(last) = chain.last() else { return chain };
+    let end = last.at + last.ms;
+    let near = chain.iter().rev().take(MOST).take_while(|s| end - s.at <= LONGEST_MS).count();
+    if near == chain.len() {
+        return chain;
     }
-    out.extend(first.judge(total(chain), Source::Game, dpi).filter(|e| (0.6..=1.6).contains(&e.landed)));
+    // Back from the shot for as long as each move is much bigger than all after
+    // it: corrections shrink toward the target.
+    let from = chain.len() - near;
+    let (mut at, mut most) = (chain.len() - 1, len(last.out));
+    while at > from && len(chain[at - 1].out) > 2.0 * most {
+        at -= 1;
+        most = len(chain[at].out);
+    }
+    &chain[at..]
 }
 
 /// Judges the first move of a shot that was seen to land, so where the hand

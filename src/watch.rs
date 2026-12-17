@@ -360,6 +360,31 @@ impl Watcher {
     }
 }
 
+/// How long to leave a busy graphics card alone.
+#[cfg(windows)]
+const REST: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// Notices when reading the screen takes the graphics card long enough for a
+/// game to feel it, as late clicks or dropped frames.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Default)]
+struct Load {
+    n: u32,
+    ms: f64,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl Load {
+    fn add(&mut self, ms: f64) {
+        self.n += 1;
+        // One hitch, such as a loading screen, isn't a trend.
+        self.ms += (ms.min(40.0) - self.ms) / f64::from(self.n.min(40));
+    }
+    fn too_much(&self) -> bool {
+        self.n >= 30 && self.ms > 5.0
+    }
+}
+
 #[cfg(windows)]
 pub use live::start;
 #[cfg(not(windows))]
@@ -380,7 +405,7 @@ mod live {
 
     unsafe extern "C" {
         fn cp_open(monitor: *mut c_void, w: *mut u32, h: *mut u32, full_w: *mut u32, error: *mut i32) -> *mut c_void;
-        fn cp_grab(eye: *mut c_void, wait_ms: u32, small: *mut u8, centre: *mut u8, age_ms: *mut f64) -> i32;
+        fn cp_grab(eye: *mut c_void, wait_ms: u32, small: *mut u8, centre: *mut u8, age_ms: *mut f64, work_ms: *mut f64) -> i32;
         fn cp_close(eye: *mut c_void);
     }
 
@@ -390,6 +415,7 @@ mod live {
         h: usize,
         small: Vec<u8>,
         centre: Vec<u8>,
+        load: Load,
     }
 
     impl Eye {
@@ -401,14 +427,17 @@ mod live {
                 return Err(why);
             }
             let (w, h) = (w as usize, h as usize);
-            Ok(Self { raw, w, h, small: vec![0; w * h * 4], centre: vec![0; CENTRE * CENTRE * 4] })
+            Ok(Self { raw, w, h, small: vec![0; w * h * 4], centre: vec![0; CENTRE * CENTRE * 4], load: Load::default() })
         }
         /// Age of the new picture in milliseconds, if there was one.
         fn grab(&mut self) -> Result<Option<f64>, ()> {
-            let mut age = 0.0;
+            let (mut age, mut work) = (0.0, 0.0);
             // SAFETY: both buffers have the sizes `cp_open` gave.
-            match unsafe { cp_grab(self.raw, 100, self.small.as_mut_ptr(), self.centre.as_mut_ptr(), &mut age) } {
-                1 => Ok(Some(age)),
+            match unsafe { cp_grab(self.raw, 100, self.small.as_mut_ptr(), self.centre.as_mut_ptr(), &mut age, &mut work) } {
+                1 => {
+                    self.load.add(work);
+                    Ok(Some(age))
+                }
                 0 => Ok(None),
                 _ => Err(()),
             }
@@ -481,6 +510,13 @@ mod live {
                         lock(&shared).on_look(watcher.view(), found);
                     }
                     if !go_on {
+                        break;
+                    }
+                    if eye.load.too_much() {
+                        // The game comes first. Let go of the screen for a while.
+                        drop(eye);
+                        lock(&shared).watch_busy();
+                        std::thread::sleep(REST);
                         break;
                     }
                     // 60 pictures a second is plenty, whatever the game runs at.
@@ -602,6 +638,15 @@ pub(crate) mod tests {
             assert!((v.delay - delay).abs() <= 8.0, "{} for {delay}", v.delay);
             assert_eq!((v.following, v.zoomed), (Some(true), false));
         }
+    }
+
+    #[test]
+    fn a_busy_graphics_card_is_left_alone() {
+        let mut l = Load::default();
+        (0..200).for_each(|i| l.add(if i % 50 == 49 { 60.0 } else { 1.5 }));
+        assert!(!l.too_much(), "{}", l.ms);
+        (0..60).for_each(|_| l.add(9.0));
+        assert!(l.too_much());
     }
 
     #[test]

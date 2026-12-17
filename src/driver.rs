@@ -33,9 +33,9 @@ impl Writer {
 pub fn encode(curve: &Curve) -> Vec<u8> {
     let mut w = Writer(vec![0u8; BASE + MODIFIER]);
 
-    // Device defaults. `set_extra_info` makes the driver pass along the raw
-    // counts next to the adjusted ones, which is what the learner measures.
-    w.0[1] = 1;
+    // Device defaults. `set_extra_info` (byte 1) stays off. It would write the raw
+    // counts into every packet, clicks too, and a program may take a marked click
+    // for a made-up one and ignore it, which leaves a button held down.
     w.f64(16, 1000.0 / 8000.0 / 2.0);
     w.f64(24, 100.0);
     w.i32(32, 1);

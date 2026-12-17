@@ -40,7 +40,7 @@ impl Freedom {
     }
     /// Largest single change. Small enough to get used to as you play.
     pub fn step(self) -> f64 {
-        (self.reach() / 5.0).min(0.03)
+        (self.reach() / 10.0).min(0.01)
     }
 }
 
@@ -60,19 +60,33 @@ pub enum Game {
     Overwatch,
     Fortnite,
     Siege,
+    CallOfDuty,
     Other,
 }
 
 impl Game {
-    pub const ALL: [Game; 7] = [
+    pub const ALL: [Game; 8] = [
         Game::Valorant,
         Game::CounterStrike,
         Game::Apex,
         Game::Overwatch,
         Game::Fortnite,
         Game::Siege,
+        Game::CallOfDuty,
         Game::Other,
     ];
+    /// From the window in front: the program's file name, or else its title.
+    pub fn from_window(title: &str, exe: &str) -> Option<Game> {
+        if is_cod(exe) { Some(Game::CallOfDuty) } else { Game::from_title(title) }
+    }
+
+    /// Its makers say their anti-cheat looks for cheats that read the screen.
+    /// CurvePaw isn't one, but it can't prove that to them, so it doesn't look
+    /// at these games unless the person says otherwise.
+    pub fn is_strict(self) -> bool {
+        self == Game::CallOfDuty
+    }
+
     /// From a window title.
     pub fn from_title(title: &str) -> Option<Game> {
         let t = title.trim().to_lowercase();
@@ -83,6 +97,7 @@ impl Game {
             ("overwatch", Game::Overwatch),
             ("fortnite", Game::Fortnite),
             ("rainbow six", Game::Siege),
+            ("call of duty", Game::CallOfDuty),
         ]
         .into_iter()
         .find(|(name, _)| t.starts_with(name) || (*name == "rainbow six" && t.contains(name)))
@@ -96,6 +111,7 @@ impl Game {
             Game::Overwatch => "Overwatch 2",
             Game::Fortnite => "Fortnite",
             Game::Siege => "Rainbow Six Siege",
+            Game::CallOfDuty => "Call of Duty",
             Game::Other => "Something else",
         }
     }
@@ -104,7 +120,7 @@ impl Game {
         match self {
             Game::Valorant => 0.07,
             Game::CounterStrike | Game::Apex => 0.022,
-            Game::Overwatch => 0.0066,
+            Game::Overwatch | Game::CallOfDuty => 0.0066,
             Game::Fortnite => 0.005555,
             Game::Siege => 0.00572958,
             Game::Other => 0.022,
@@ -114,7 +130,7 @@ impl Game {
     pub fn fov(self) -> f64 {
         match self {
             Game::CounterStrike | Game::Apex => 106.0,
-            Game::Fortnite => 80.0,
+            Game::Fortnite | Game::CallOfDuty => 80.0,
             Game::Siege => 91.0,
             _ => 103.0,
         }
@@ -126,9 +142,19 @@ impl Game {
             Game::Overwatch => 4.5,
             Game::Fortnite => 7.0,
             Game::Siege => 10.0,
+            Game::CallOfDuty => 6.0,
             Game::Other => 1.2,
         }
     }
+}
+
+/// `cod.exe`, and one for each year: `cod26-cod.exe`, and `sp26-cod.exe` for its
+/// campaign.
+pub fn is_cod(exe: &str) -> bool {
+    let e = exe.to_lowercase();
+    let year = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    e == "cod.exe"
+        || e.strip_suffix("-cod.exe").is_some_and(|s| ["cod", "sp", "mp"].iter().any(|k| s.strip_prefix(k).is_some_and(year)))
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -148,11 +174,14 @@ pub struct Prefs {
     pub learn_in_games: bool,
     /// Watch the game's picture to see hits, misses and the real sensitivity.
     pub watch: bool,
+    /// Watch even games whose anti-cheat looks for programs that read the screen.
+    pub watch_strict: bool,
     /// Try small variations against the current curve in Practice.
     pub experiments: bool,
     /// Mouse button that shoots: 0 left, 1 right, 2 middle, 3 and 4 the sides.
     pub fire: u8,
     pub keep_running: bool,
+    pub auto_update: bool,
     /// Sensitivity last used in each game.
     pub senses: Vec<(Game, f64)>,
 }
@@ -172,15 +201,28 @@ impl Default for Prefs {
             freedom: Freedom::Best,
             learn_in_games: true,
             watch: true,
+            watch_strict: false,
             experiments: true,
             fire: 0,
             keep_running: true,
+            auto_update: true,
             senses: vec![],
         }
     }
 }
 
 impl Prefs {
+    /// Whether to watch this game's picture.
+    pub fn may_watch(&self, g: Option<Game>) -> bool {
+        self.watch && self.learn_in_games && (self.watch_strict || !g.is_some_and(Game::is_strict))
+    }
+
+    /// Takes over a sensitivity read from the game's own settings.
+    pub fn set_sens(&mut self, sens: f64) {
+        self.game_sens = sens.clamp(0.001, 200.0);
+        self.remember_sens();
+    }
+
     pub fn degrees_per_count(&self) -> f64 {
         (self.game.yaw() * self.game_sens).clamp(1e-4, 2.0)
     }
@@ -601,7 +643,11 @@ fn goal_speeds() -> impl Iterator<Item = f64> {
     (0..n).map(move |k| lo * (hi / lo).powf(k as f64 / (n - 1) as f64))
 }
 
-const MIN_STROKES: u32 = 40;
+const MIN_STROKES: u32 = 12;
+/// Shots one entry in the history covers while the curve is followed in small
+/// steps, and how far it may drift in that time.
+const STRETCH: f64 = 80.0;
+const STRETCH_GAP: f64 = 0.04;
 
 /// Average difference between two curves, as a log ratio.
 pub fn gap(a: &Curve, b: &Curve) -> f64 {
@@ -742,13 +788,39 @@ impl Profile {
 
     fn record(&mut self, c: Curve, why: String, origin: Origin) {
         self.active = c.clone();
-        self.versions.push(Version::new(c, why, origin));
+        // Small steps share one entry until it has enough shots to be compared
+        // with the one before it. A step that size needs no getting used to.
+        let before = self.versions.len().checked_sub(2).map(|i| self.versions[i].curve.clone());
+        match self.versions.last_mut() {
+            Some(v)
+                if origin == Origin::Tuned
+                    && v.origin == Origin::Tuned
+                    && v.strokes() < STRETCH
+                    && before.is_some_and(|b| gap(&b, &c) < STRETCH_GAP) =>
+            {
+                (v.curve, v.why) = (c, why);
+            }
+            _ => {
+                let mut v = Version::new(c, why, origin);
+                if origin == Origin::Tuned {
+                    v.skip = 0;
+                }
+                self.versions.push(v);
+            }
+        }
         if self.versions.len() > 60 {
             self.versions.remove(0);
         }
         self.since_change = 0;
         // A test only means something against the curve it started with.
         self.test = None;
+    }
+
+    /// Counts mean a different hand speed now, so older shots say less.
+    pub fn dpi_changed(&mut self, was: f64) {
+        if (self.prefs.dpi / was).ln().abs() > 0.1 {
+            self.memory.discount(self.memory.len(), 0.3);
+        }
     }
 
     /// Grows with each new piece of evidence since the last change.
@@ -775,9 +847,9 @@ impl Profile {
         if let Some(c) = self.undo_step() {
             return Some(c);
         }
-        let (c, biggest) = self.tune_step()?;
+        let (c, wanted) = self.tune_step()?;
         // A test in progress is thrown away by a change, so only for a real one.
-        (self.test.is_none() || biggest > 0.02).then_some(c)
+        (self.test.is_none() || wanted > 0.02).then_some(c)
     }
 
     /// Looks at everything measured on the last curve that differed from this
@@ -821,11 +893,19 @@ impl Profile {
         let biggest = (0..learn::KNOTS)
             .map(|i| (curve.eval(knot_speed(i)) / self.active.eval(knot_speed(i))).ln().abs())
             .fold(0.0, f64::max);
-        if biggest < 0.012 {
+        // How far the shots say to go in all, of which this is one step.
+        let wanted = (0..learn::KNOTS)
+            .map(|i| {
+                let s = knot_speed(i);
+                (at_knots(&fit.shift, s) - (self.active.eval(s) / self.home.eval(s)).ln()).abs()
+            })
+            .fold(0.0, f64::max);
+        // Less than this is noise, and at the limit there is nowhere to go.
+        if wanted < 0.012 || biggest < 0.003 {
             return None;
         }
         let why = self.explain(&curve);
-        Some((Change { curve, why, kind: ChangeKind::Tune }, biggest))
+        Some((Change { curve, why, kind: ChangeKind::Tune }, wanted))
     }
 
     // Testing variations in Practice.

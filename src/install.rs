@@ -23,8 +23,7 @@ const RAW_ACCEL: &str = "https://github.com/RawAccelOfficial/rawaccel/releases/d
 const RAW_ACCEL_SHA256: &str = "770fe3ae0919ca3c4d412f58c985eb27f5434decad809f7e8206de4e8852eec4";
 
 /// True if version `a` is newer than `b`. Only plain numbers with dots.
-#[cfg(any(windows, test))]
-fn newer(a: &str, b: &str) -> bool {
+pub fn newer(a: &str, b: &str) -> bool {
     let parts = |s: &str| s.split('.').map(|p| p.parse::<u32>().unwrap_or(0)).collect::<Vec<_>>();
     parts(a) > parts(b)
 }
@@ -307,6 +306,11 @@ mod imp {
                     }
                 });
             }
+            Some("--update") => return Some(match crate::update::now() {
+                Ok(false) => 0,
+                Ok(true) => 2,
+                Err(_) => 1,
+            }),
             Some("--uninstall") => return Some(uninstall(data, has("--quiet"))),
             Some("--quit") => return Some(i32::from(!close_running())),
             _ => {}
@@ -329,6 +333,9 @@ mod imp {
         }
         match put_in_place(&here, &home).and_then(|()| Ok(open(&home, &args)?)) {
             Ok(()) => Some(0),
+            // An update nobody asked for just now stays quiet and tries later.
+            Err(Stop::Busy) if has("--updated") => Some(1),
+            Err(Stop::Failed(_)) if has("--updated") && home.exists() => Some(i32::from(open(&home, &args).is_err())),
             Err(Stop::Busy) => {
                 crate::windows::alert("CurvePaw is open and couldn't be closed. Use File, Exit in its window, then open this file again.");
                 Some(1)
@@ -451,6 +458,11 @@ mod imp {
         read_text(HKEY_LOCAL_MACHINE, MICE, "UpperFilters").is_some_and(|f| f.split('\0').any(|x| x.eq_ignore_ascii_case("rawaccel")))
     }
 
+    /// Custom Curve's driver sits on the mice too, even with its window closed.
+    pub fn custom_curve_driver() -> bool {
+        read_text(HKEY_LOCAL_MACHINE, MICE, "UpperFilters").is_some_and(|f| f.split('\0').any(|x| x.eq_ignore_ascii_case("ccmouse")))
+    }
+
     /// 100 ns steps since the PC last started, and since the driver was put in.
     fn ages() -> Option<(u64, u64)> {
         // SAFETY: every call fills a local.
@@ -507,11 +519,21 @@ mod imp {
         unsafe { IsWow64Process2(GetCurrentProcess(), &mut p, &mut native) == 0 || native == 0x8664 }
     }
 
-    fn is_genuine(bytes: &[u8]) -> bool {
+    pub fn sha256(bytes: &[u8]) -> Option<String> {
         let mut hash = [0u8; 32];
         // SAFETY: both lengths match their buffers.
         let code = unsafe { BCryptHash(BCRYPT_SHA256_ALG_HANDLE, null(), 0, bytes.as_ptr(), bytes.len() as u32, hash.as_mut_ptr(), 32) };
-        code == 0 && hash.iter().map(|b| format!("{b:02x}")).collect::<String>() == RAW_ACCEL_SHA256
+        (code == 0).then(|| hash.iter().map(|b| format!("{b:02x}")).collect())
+    }
+
+    /// Downloads one file.
+    pub fn fetch(from: &str, to: &Path) -> Result<(), String> {
+        // SAFETY: both strings are null terminated and outlive the call.
+        let code = unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            URLDownloadToFileW(null_mut(), wide(from).as_ptr(), wide(&to.to_string_lossy()).as_ptr(), 0, null_mut())
+        };
+        if code == 0 { Ok(()) } else { Err(format!("The download failed ({code:#x}).")) }
     }
 
     /// Gets Raw Accel from its own page, checks it is the exact file this app was
@@ -522,14 +544,9 @@ mod imp {
         }
         step("Getting Raw Accel from its own page...");
         let file = std::env::temp_dir().join(format!("curvepaw-raw-accel-{}.zip", std::process::id()));
-        // SAFETY: both strings are null terminated and outlive the call.
-        let code = unsafe {
-            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-            URLDownloadToFileW(null_mut(), wide(RAW_ACCEL).as_ptr(), wide(&file.to_string_lossy()).as_ptr(), 0, null_mut())
-        };
-        let result = if code != 0 {
+        let result = if fetch(RAW_ACCEL, &file).is_err() {
             Err("I couldn't download Raw Accel. Check your internet connection, then try again.".to_owned())
-        } else if !std::fs::read(&file).is_ok_and(|b| is_genuine(&b)) {
+        } else if !std::fs::read(&file).is_ok_and(|b| sha256(&b).as_deref() == Some(RAW_ACCEL_SHA256)) {
             Err("The Raw Accel download wasn't the file I expected, so I didn't open it. Try again later.".to_owned())
         } else {
             step("Windows will ask for permission. Choose Yes.");
@@ -589,7 +606,7 @@ mod imp {
     /// The part that runs with permission. It checks the file again, and unpacks
     /// it where only an administrator can change it before running anything.
     fn place_driver(zip: &Path) -> i32 {
-        let Some(bytes) = std::fs::read(zip).ok().filter(|b| is_genuine(b)) else { return 2 };
+        let Some(bytes) = std::fs::read(zip).ok().filter(|b| sha256(b).as_deref() == Some(RAW_ACCEL_SHA256)) else { return 2 };
         let unpack = || -> io::Result<PathBuf> {
             let dir = folder(&FOLDERID_ProgramFiles)?.join(DRIVER_FOLDER);
             std::fs::create_dir_all(&dir)?;
@@ -692,6 +709,9 @@ mod other {
     }
     pub fn driver_state() -> Driver {
         Driver::Missing
+    }
+    pub fn custom_curve_driver() -> bool {
+        false
     }
     pub fn is_x64() -> bool {
         true

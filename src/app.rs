@@ -292,16 +292,20 @@ impl App {
         });
         ui.menu_button("Mouse and game", |ui| {
             ui.set_min_width(250.0);
-            mouse_and_game(ui, &mut prefs);
+            mouse_and_game(ui, &mut prefs, &self.shared);
         });
         ui.separator();
         ui.checkbox(&mut prefs.learn_in_games, "Learn while I play");
         ui.add_enabled(prefs.learn_in_games, egui::Checkbox::new(&mut prefs.watch, "Watch my game to see hits and misses"))
             .on_hover_text("Reads the game's picture up to 60 times a second, on this PC only. Nothing is saved or sent.");
+        ui.add_enabled(prefs.learn_in_games && prefs.watch, egui::Checkbox::new(&mut prefs.watch_strict, "Watch Call of Duty too"))
+            .on_hover_text(COD_NOTE);
         ui.checkbox(&mut prefs.experiments, "Test small variations in Practice");
         ui.separator();
         ui.checkbox(&mut self.show_wanted, "Show the curve I asked for");
         ui.checkbox(&mut prefs.keep_running, "Keep learning when I close the window");
+        ui.checkbox(&mut prefs.auto_update, "Update CurvePaw by itself")
+            .on_hover_text("Looks at CurvePaw's GitHub page for a new version. Never during a game.");
         let mut on = windows::starts_with_windows();
         if ui.checkbox(&mut on, "Start with Windows").changed()
             && let Err(e) = windows::set_start_with_windows(on)
@@ -771,7 +775,7 @@ impl App {
                 title(ui, "What do you play, and at what settings?");
                 note(ui, "Practice uses this to turn at the same speed as your game.");
                 ui.add_space(8.0);
-                mouse_and_game(ui, a);
+                mouse_and_game(ui, a, &self.shared);
                 if a.game == Game::Other {
                     note(ui, "For other games, change the number until a turn in Practice feels like your game.");
                 }
@@ -836,7 +840,7 @@ impl App {
                     "Only while a game fills the screen and has your mouse, up to 60 pictures a second.",
                     "Each picture is measured on this PC and thrown away in under a second. None are saved or sent.",
                     "It never touches the game, draws over it, points at anyone, moves your mouse or shoots.",
-                    "Some games have rules about programs that look at the screen. Check yours if you play ranked.",
+                    "In Call of Duty I only use the mouse, because its anti-cheat looks for programs that read the screen. Options can change that.",
                 ] {
                     note(ui, s);
                 }
@@ -1290,6 +1294,11 @@ impl App {
         if let DriverState::Off(why @ (Problem::TurnedOff | Problem::Taken | Problem::Failed(_))) = &state {
             row(false, "Your curve isn't on", &why.to_string());
         }
+        let (playing, mouse, dpi) = {
+            let e = lock(&self.shared);
+            (e.playing, e.mouse.clone(), e.profile.prefs.dpi)
+        };
+        let strict = playing.is_some_and(Game::is_strict) && !lock(&self.shared).profile.prefs.watch_strict;
         let (watch, learn, watch_note, shots, view, save_error) = {
             let e = lock(&self.shared);
             let p = &e.profile;
@@ -1299,8 +1308,16 @@ impl App {
             row(false, "Your profile isn't saving", &format!("Windows said: {why}. Check that your disk isn't full."));
         }
         section(ui, "Games");
+        ui.label(match mouse {
+            Some(m) => format!("Your {} mouse says it's at {:.0} DPI. I check again every 20 seconds outside games.", m.brand, m.dpi),
+            None => format!("Your mouse doesn't tell me its DPI, so I use {dpi:.0}. Options, Mouse and game can measure it."),
+        });
+        if let Some(g) = playing {
+            ui.label(format!("{} is in front.", g.name()));
+        }
         ui.label(if in_game { "A game has the mouse right now, so I'm learning from it." } else { "I learn when a game fills the screen and hides the pointer. In menus and on the desktop I don't." });
         ui.label(match (watch && learn, watch_note) {
+            (true, _) if strict => COD_NOTE.into(),
             (false, _) => "Watching your game is off. You can turn it on in Options.".into(),
             (true, Some(why)) => why,
             (true, None) if view.following == Some(true) => format!("I can see your view turn with the mouse. So far I could tell how {shots} shots went."),
@@ -1313,12 +1330,12 @@ impl App {
         title(ui, "How it works");
         for (h, s) in [
             ("The curve", "Left to right is how fast your hand moves. Up is how much the mouse speeds up. Drag a point to move it. Double-click to add one. Right-click to bend or remove it. Then press Apply."),
-            ("Learning", "Your mouse movement is cut into single moves, and a small model on this PC learns from them. For each shot I compare how far your first move went with how far it had to go. Going past means that speed is too quick, and stopping short means it's too slow. When many shots agree, the curve moves by up to 3% at that speed."),
+            ("Learning", "Your mouse movement is cut into single moves, and a small model on this PC learns from them. For each shot I compare how far your first move went with how far it had to go. Going past means that speed is too quick, and stopping short means it's too slow. When enough shots agree, the curve moves a little at that speed, up to 1% at a time, while you play."),
             ("Your own habits", "Most people stop a little short on purpose. I learn how much you do, and only fix what differs from that."),
             ("Watching your game", "If you allow it, I read the game's picture up to 60 times a second to see how your view turns. After you shoot, I look for a hit marker or a kill badge. If you had to move sideways before the shot that got the kill, that move is how far off the one before it was. Shots I can't read stay unknown. I also spot your real sensitivity, scopes, and when you're watching someone else, and skip what isn't your normal aim."),
             ("Would it have hit?", "In Practice, each miss is replayed at other speeds. I'll tell you if a slower or faster curve would have hit, or if it wasn't the curve."),
             ("Keeping score", "Each change is compared with the curve before it, and undone if you aim worse. When nothing needs fixing, Practice tests a small variation against your curve, target by target, and keeps it only if it's clearly better."),
-            ("Getting used to it", "Changes are small, at least five minutes apart, and never while you move or fight. If you want it to hold still before a big match, use Options, Tuning, Off."),
+            ("Getting used to it", "The curve follows your aim in steps of up to 1%, as often as every 45 seconds, in the moments when you aren't moving or shooting. If you want it to hold still before a big match, use Options, Tuning, Off."),
             ("Practice", "Points come from clean, quick hits and staying on the moving target. After a warm-up, each round trains what your best shots already do. About 50 minutes a day is where most of the gain is."),
             ("If something feels off", "Open My aim, then Changes, and press Go back beside any earlier curve. Help, Doctor finds what's wrong and fixes what it can. It's in the Start menu too, for when this window won't open."),
             ("Your data", "Everything stays on this PC. CurvePaw goes online only when you tell it to install the mouse driver, to get it from Raw Accel's own page. It never saves pictures of your game."),
@@ -1441,7 +1458,7 @@ impl eframe::App for App {
         self.look_in();
         self.clip_finished();
         // Enough to keep the speed bar and status fresh without using the CPU.
-        ctx.request_repaint_after(Duration::from_millis(if !ctx.input(|i| i.focused) { 250 } else if lively() { 16 } else { 50 }));
+        ctx.request_repaint_after(Duration::from_millis(if lock(&self.shared).in_game { 2000 } else if !ctx.input(|i| i.focused) { 250 } else if lively() { 16 } else { 50 }));
 
         if !matches!(self.page, Page::Setup(_)) {
             egui::Panel::top("menu")
@@ -1488,9 +1505,21 @@ const FOCUSES: [(Focus, &str); 4] = [
     (Focus::Everything, "All of it"),
 ];
 
+const COD_NOTE: &str = "In Call of Duty I learn from the mouse and don't look at the screen. Its anti-cheat looks for programs that read the screen, and a ban can be permanent.";
+
 const FIRE: [&str; 5] = ["Left button", "Right button", "Middle button", "Back side button", "Front side button"];
 
-fn mouse_and_game(ui: &mut Ui, a: &mut Prefs) {
+fn mouse_and_game(ui: &mut Ui, a: &mut Prefs, shared: &Shared) {
+    let (mouse, measuring, measured, sens_found) = {
+        let mut e = lock(shared);
+        (e.mouse.clone(), e.measuring.is_some(), e.measured.take(), e.sens_found.filter(|_| a.game == Game::CallOfDuty))
+    };
+    if let Some(dpi) = mouse.as_ref().map(|m| m.dpi).or(measured) {
+        a.dpi = dpi;
+    }
+    if let Some(s) = sens_found {
+        a.set_sens(s);
+    }
     egui::Grid::new("game").num_columns(2).spacing(vec2(18.0, 14.0)).show(ui, |ui| {
         ui.label("Game");
         let mut game = a.game;
@@ -1504,10 +1533,27 @@ fn mouse_and_game(ui: &mut Ui, a: &mut Prefs) {
         }
         ui.end_row();
         ui.label("In-game sensitivity");
-        ui.add(egui::DragValue::new(&mut a.game_sens).speed(0.005).range(0.001..=200.0).max_decimals(4));
+        if sens_found.is_some() {
+            ui.label(format!("{:.2}, read from your game's settings", a.game_sens));
+        } else {
+            ui.add(egui::DragValue::new(&mut a.game_sens).speed(0.005).range(0.001..=200.0).max_decimals(4));
+        }
         ui.end_row();
         ui.label("Mouse DPI");
-        ui.add(egui::DragValue::new(&mut a.dpi).speed(10.0).range(100.0..=50000.0).max_decimals(0));
+        match &mouse {
+            Some(m) => {
+                ui.label(format!("{:.0}, read from your {} mouse", m.dpi, m.brand));
+            }
+            None => {
+                ui.horizontal(|ui| {
+                    ui.add(egui::DragValue::new(&mut a.dpi).speed(10.0).range(100.0..=50000.0).max_decimals(0));
+                    let text = if measuring { "Cancel" } else { "Measure it" };
+                    if ui.button(text).on_hover_text("For mice that don't tell me. You slide the mouse along a bank card.").clicked() {
+                        lock(shared).measure(!measuring);
+                    }
+                });
+            }
+        }
         ui.end_row();
         ui.label("You shoot with");
         egui::ComboBox::from_id_salt("fire").width(210.0).selected_text(FIRE[usize::from(a.fire).min(4)]).show_ui(ui, |ui| {
@@ -1517,6 +1563,15 @@ fn mouse_and_game(ui: &mut Ui, a: &mut Prefs) {
         });
         ui.end_row();
     });
+    if measuring && mouse.is_none() {
+        card_steps(ui, a);
+    }
+}
+
+/// The steps for measuring, while it waits.
+fn card_steps(ui: &mut Ui, a: &Prefs) {
+    let button = FIRE[usize::from(a.fire).min(4)].to_lowercase();
+    note(ui, format!("Lay a bank card flat beside the mouse. Hold the {button}, slide the mouse sideways by exactly the card's long side, and let go."));
 }
 
 fn ago(s: u64) -> String {

@@ -94,6 +94,10 @@ pub fn examine(dir: &Path) -> Vec<Finding> {
     });
 
     let profile = engine::load_profile(&dir.join("profile.json"));
+    all.push(match crate::mouse::read_any() {
+        Some(m) => good(format!("Your {} mouse says it's at {:.0} DPI", m.brand, m.dpi)),
+        None => note("Your mouse doesn't tell its DPI", "Logitech and Razer mice do, unless they are asleep. For others, use Measure it in Options, Mouse and game.", None),
+    });
     if profile.as_ref().is_ok_and(|p| !p.prefs.watch || !p.prefs.learn_in_games) {
         all.push(note("Watching your game is off", "You can turn it on in Options. It learns from the mouse either way.", None));
     } else {
@@ -111,6 +115,14 @@ pub fn examine(dir: &Path) -> Vec<Finding> {
     });
     if let Err(e) = can_write(dir) {
         all.push(bad("CurvePaw can't save", format!("Check that your disk isn't full, and that your virus scanner allows CurvePaw. Windows said: {e}"), None));
+    }
+    let faults = std::fs::read_to_string(dir.join("clicks.log")).unwrap_or_default();
+    let (n, last) = recent_clicks(&faults, crate::tuner::unix_now());
+    if n > 0 {
+        all.push(bad(format!("{n} mouse clicks went wrong this week"), format!("Send this report so it can be looked into. Last ones: {last}"), None));
+    }
+    if install::custom_curve_driver() {
+        all.push(note("Custom Curve's mouse driver is loaded too", "Every movement and click goes through two drivers. If clicks stick or come late, uninstall Custom Curve and restart.", None));
     }
     if let Some(line) = last_crash(dir) {
         all.push(note("Something went wrong earlier", line, None));
@@ -157,6 +169,18 @@ fn can_write(dir: &Path) -> std::io::Result<()> {
 fn last_crash(dir: &Path) -> Option<String> {
     let text = std::fs::read_to_string(dir.join("crash.log")).ok()?;
     recent_crash(&text, crate::tuner::unix_now())
+}
+
+/// How many faults this version wrote down in the last week, and the newest few.
+fn recent_clicks(text: &str, now: u64) -> (usize, String) {
+    let mark = format!(" v{}: ", env!("CARGO_PKG_VERSION"));
+    let all: Vec<_> = text
+        .lines()
+        .filter_map(|l| l.split_once(&mark))
+        .filter(|(when, _)| when.parse::<u64>().is_ok_and(|w| now.saturating_sub(w) < 7 * 86_400))
+        .map(|(_, what)| what)
+        .collect();
+    (all.len(), all[all.len().saturating_sub(5)..].join("; "))
 }
 
 fn recent_crash(text: &str, now: u64) -> Option<String> {

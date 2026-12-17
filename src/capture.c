@@ -140,17 +140,19 @@ static HRESULT read_back(Eye *e, ID3D11Texture2D *t, UINT w, UINT h, uint8_t *to
 }
 
 /* Waits for the next picture. 1: got one. 0: nothing new. Below 0: start over.
- * `small` gets sw*sh and `mid` MID*MID pixels, four bytes each. */
-int32_t cp_grab(Eye *e, uint32_t wait_ms, uint8_t *small_to, uint8_t *mid_to, double *age_ms) {
+ * `small` gets sw*sh and `mid` MID*MID pixels, four bytes each. `work_ms` is how
+ * long the graphics card took over it, which grows when a game needs all of it. */
+int32_t cp_grab(Eye *e, uint32_t wait_ms, uint8_t *small_to, uint8_t *mid_to, double *age_ms, double *work_ms) {
     DXGI_OUTDUPL_FRAME_INFO info;
     IDXGIResource *res = NULL;
     ID3D11Texture2D *frame = NULL;
     D3D11_TEXTURE2D_DESC d;
     D3D11_BOX box;
-    LARGE_INTEGER now, hz;
+    LARGE_INTEGER now, hz, began;
     HRESULT hr = IDXGIOutputDuplication_AcquireNextFrame(e->dup, wait_ms, &info, &res);
     if (hr == DXGI_ERROR_WAIT_TIMEOUT) return 0;
     if (FAILED(hr)) return -1;
+    QueryPerformanceCounter(&began);
     if (info.LastPresentTime.QuadPart == 0) { /* only the pointer moved */
         IDXGIResource_Release(res);
         return FAILED(IDXGIOutputDuplication_ReleaseFrame(e->dup)) ? -1 : 0;
@@ -183,5 +185,6 @@ int32_t cp_grab(Eye *e, uint32_t wait_ms, uint8_t *small_to, uint8_t *mid_to, do
     QueryPerformanceCounter(&now);
     QueryPerformanceFrequency(&hz);
     *age_ms = (double)(now.QuadPart - info.LastPresentTime.QuadPart) * 1000.0 / (double)hz.QuadPart;
+    *work_ms = (double)(now.QuadPart - began.QuadPart) * 1000.0 / (double)hz.QuadPart;
     return 1;
 }
