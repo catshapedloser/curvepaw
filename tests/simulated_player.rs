@@ -30,6 +30,8 @@ struct Player {
     t: f64,
     carry: V2,
     last_packet: f64,
+    /// Keeps looking around and following people right up to each shot.
+    busy: bool,
 }
 
 impl Player {
@@ -60,6 +62,31 @@ impl Player {
         }
         0.5 * (lo + hi)
     }
+    /// Moves the hand `raw` dots along `dir`. Returns how far the view went.
+    fn swipe(&mut self, raw: f64, dir: V2, ms: usize, p: &Profile, s: &mut Splitter, chain: &mut Vec<Stroke>) -> V2 {
+        let (mut sent, mut pos, mut went) = ([0.0; 2], 0.0, [0.0; 2]);
+        for i in 0..ms {
+            pos += raw / ms as f64 * shape(i as f64 / ms as f64);
+            let now = [(dir[0] * pos).round(), (dir[1] * pos).round()];
+            let r = [now[0] - sent[0], now[1] - sent[1]];
+            sent = now;
+            self.t += 1.0;
+            if r == [0.0; 2] {
+                s.advance(self.t, &p.active, chain);
+                continue;
+            }
+            // The driver divides by the time since the previous packet.
+            let dt = (self.t - self.last_packet).clamp(0.0625, 100.0);
+            self.last_packet = self.t;
+            let g = p.active.eval(len(r) / dt);
+            let o = [r[0] * g + self.carry[0], r[1] * g + self.carry[1]];
+            let whole = [o[0].trunc(), o[1].trunc()];
+            self.carry = [o[0] - whole[0], o[1] - whole[1]];
+            s.push(self.t, r, whole, &p.active, chain);
+            went = [went[0] + whole[0], went[1] + whole[1]];
+        }
+        went
+    }
     /// One aimed shot at `target`, with corrections. Returns strokes used.
     fn shoot(&mut self, target: V2, p: &mut Profile, s: &mut Splitter, practice: bool) -> f64 {
         let mut left = target;
@@ -68,6 +95,14 @@ impl Player {
         if practice {
             s.advance(self.t, &p.active, &mut vec![]);
             s.set_target(Some(target));
+        }
+        if self.busy {
+            for _ in 0..3 + (6.0 * self.rng.unit()) as usize {
+                let raw = 20.0 * 20f64.powf(self.rng.unit());
+                let a = std::f64::consts::TAU * self.rng.unit();
+                self.swipe(raw, [a.cos(), a.sin()], Self::ms(raw), p, s, &mut chain);
+                self.t += 60.0 * self.rng.unit();
+            }
         }
         for k in 0..6 {
             let d = len(left);
@@ -80,32 +115,10 @@ impl Player {
             let u = [left[0] / d, left[1] / d];
             let dir = [u[0] - u[1] * turn, u[1] + u[0] * turn];
             let raw = self.plan(d * aim.max(0.2), dir);
-            let mut sent = [0.0; 2];
-            let mut pos = 0.0;
-            let mut moved = 0.0;
-            for i in 0..ms {
-                pos += raw / ms as f64 * shape(i as f64 / ms as f64);
-                let now = [(dir[0] * pos).round(), (dir[1] * pos).round()];
-                let r = [now[0] - sent[0], now[1] - sent[1]];
-                sent = now;
-                self.t += 1.0;
-                if r == [0.0; 2] {
-                    s.advance(self.t, &p.active, &mut chain);
-                    continue;
-                }
-                // The driver divides by the time since the previous packet.
-                let dt = (self.t - self.last_packet).clamp(0.0625, 100.0);
-                self.last_packet = self.t;
-                let g = p.active.eval(len(r) / dt);
-                let o = [r[0] * g + self.carry[0], r[1] * g + self.carry[1]];
-                let whole = [o[0].trunc(), o[1].trunc()];
-                self.carry = [o[0] - whole[0], o[1] - whole[1]];
-                s.push(self.t, r, whole, &p.active, &mut chain);
-                moved += whole[0] * u[0] + whole[1] * u[1];
-                left = [left[0] - whole[0], left[1] - whole[1]];
-            }
+            let went = self.swipe(raw, dir, ms, p, s, &mut chain);
+            left = [left[0] - went[0], left[1] - went[1]];
             if k == 0 {
-                first = moved / d;
+                first = (went[0] * u[0] + went[1] * u[1]) / d;
             }
             // Short pause to see where it landed.
             self.t += 40.0 + 40.0 * self.rng.unit();
@@ -167,11 +180,15 @@ fn play(ideal: Curve, practice: bool, shots: usize, freedom: Freedom, seed: u64)
 }
 
 fn play_as(ideal: Curve, habit: f64, practice: bool, shots: usize, freedom: Freedom, seed: u64) -> Outcome {
+    play_like(ideal, habit, practice, false, shots, freedom, seed)
+}
+
+fn play_like(ideal: Curve, habit: f64, practice: bool, busy: bool, shots: usize, freedom: Freedom, seed: u64) -> Outcome {
     let mut p = Profile::default();
     p.prefs.freedom = freedom;
     p.prefs.mode = Mode::Auto;
     let mut s = Splitter::default();
-    let mut who = Player { ideal: ideal.clone(), rng: Rng(seed), noise: 0.10, habit, t: 0.0, carry: [0.0; 2], last_packet: 0.0 };
+    let mut who = Player { ideal: ideal.clone(), rng: Rng(seed), noise: 0.10, habit, t: 0.0, carry: [0.0; 2], last_packet: 0.0, busy };
     let before = curve_gap(&p.active, &ideal);
     let (mut changes, mut undone) = (0, 0);
     for n in 0..shots {
@@ -210,6 +227,22 @@ fn game_play_moves_toward_the_players_curve() {
         let o = play(ideal.clone(), false, 1200, Freedom::Some, seed * 104729);
         println!("game seed {seed}: gap {:.3} -> {:.3}, {} changes, {} undone", o.before, o.after, o.changes, o.undone);
         assert!(o.after < o.before * 0.6);
+    }
+}
+
+/// A fast shooter: the hand never rests before a shot. It has to learn from
+/// that too, and not be pulled off a curve that already fits.
+#[test]
+fn it_learns_in_the_middle_of_a_fight() {
+    let ideal = Curve::default().scaled(|_| 0.84);
+    for seed in 1..=5 {
+        let o = play_like(ideal.clone(), 0.97, false, true, 1500, Freedom::Some, seed * 15485863);
+        println!("busy seed {seed}: gap {:.3} -> {:.3}, {} changes, {} undone", o.before, o.after, o.changes, o.undone);
+        report(&o.profile, &ideal);
+        assert!(o.after < o.before * 0.7);
+        let o = play_like(Curve::default(), 0.97, false, true, 1500, Freedom::Some, seed * 15485863);
+        println!("  already fits: off by {:.3}, {} changes", o.after, o.changes);
+        assert!(o.after < 0.05);
     }
 }
 
@@ -306,7 +339,7 @@ fn flat_stroke(far: f64, landed: f64) -> Stroke {
 fn undo_happens_once() {
     let mut p = Profile::default();
     let mut s = Splitter::default();
-    let mut who = Player { ideal: Curve::default(), rng: Rng(7), noise: 0.08, habit: 0.97, t: 0.0, carry: [0.0; 2], last_packet: 0.0 };
+    let mut who = Player { ideal: Curve::default(), rng: Rng(7), noise: 0.08, habit: 0.97, t: 0.0, carry: [0.0; 2], last_packet: 0.0, busy: false };
     let mut round = |p: &mut Profile, n: usize| {
         for _ in 0..n {
             let d = 15.0 * 80f64.powf(who.rng.unit());
@@ -372,7 +405,7 @@ fn a_bad_change_is_undone() {
     let ideal = Curve::default();
     let mut p = Profile::default();
     let mut s = Splitter::default();
-    let mut who = Player { ideal: ideal.clone(), rng: Rng(99), noise: 0.08, habit: 0.97, t: 0.0, carry: [0.0; 2], last_packet: 0.0 };
+    let mut who = Player { ideal: ideal.clone(), rng: Rng(99), noise: 0.08, habit: 0.97, t: 0.0, carry: [0.0; 2], last_packet: 0.0, busy: false };
     let mut round = |p: &mut Profile, n: usize| {
         for _ in 0..n {
             let d = 15.0 * 80f64.powf(who.rng.unit());
@@ -402,7 +435,7 @@ fn profiles_survive_saving() {
 fn measuring_is_unbiased() {
     let mut s = Splitter::default();
     let mut p = Profile::default();
-    let mut who = Player { ideal: Curve::default(), rng: Rng(77), noise: 0.10, habit: 0.97, t: 0.0, carry: [0.0; 2], last_packet: 0.0 };
+    let mut who = Player { ideal: Curve::default(), rng: Rng(77), noise: 0.10, habit: 0.97, t: 0.0, carry: [0.0; 2], last_packet: 0.0, busy: false };
     for &d in &[15.0, 30.0, 60.0, 120.0, 250.0, 500.0, 1000.0] {
         p.memory.clear();
         let mut truth = 0.0;

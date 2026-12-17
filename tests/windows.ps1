@@ -1,7 +1,7 @@
 # Goes through a whole life on a real Windows machine: download, install, open,
 # questions, mouse driver, doctor, update, remove. Meant for a throwaway machine,
 # because it installs a mouse driver. Pictures and the report go in -Out.
-param([Parameter(Mandatory)][string]$Exe, [string]$Out = "windows-results")
+param([Parameter(Mandatory)][string]$Exe, [string]$Out = "windows-results", [string]$Older = "")
 $ErrorActionPreference = "Stop"
 New-Item -ItemType Directory -Force $Out | Out-Null
 $Out = (Resolve-Path $Out).Path
@@ -44,7 +44,7 @@ function Shot($name) {
 }
 # New machines open a Start menu and a Linux prompt by themselves, over everything.
 function Front {
-  Stop-Process -Name wsl, wslhost, StartMenuExperienceHost -Force -ErrorAction SilentlyContinue
+  Stop-Process -Name wsl, wslhost, WindowsTerminal, StartMenuExperienceHost -Force -ErrorAction SilentlyContinue
   Start-Sleep 1
   # Windows only lets a script move a window forward while Alt is down.
   [W]::keybd_event(0x12, 0, 0, [IntPtr]::Zero); [W]::SetForegroundWindow((Window)) | Out-Null; [W]::keybd_event(0x12, 0, 2, [IntPtr]::Zero)
@@ -156,6 +156,29 @@ if (-not $arm) {
   Shot "live"
 }
 
+# A stand-in for Call of Duty: its program name, a full screen, a hidden pointer,
+# and its settings file. Nothing in the window's title gives it away.
+$cod = "$env:LOCALAPPDATA\Activision\Call of Duty\players\1234"
+New-Item -ItemType Directory -Force $cod | Out-Null
+Set-Content "$cod\g.cod26.1.0.l.txt" "MouseHorizontalSensibility@0;1;2 = 6.25 // 0.01 to 100"
+$game = "$env:TEMP\cod26-cod.exe"
+$source = 'using System.Windows.Forms; class G { [System.STAThread] static void Main() { var f = new Form { Text = "stand-in", FormBorderStyle = FormBorderStyle.None, WindowState = FormWindowState.Maximized, TopMost = true, BackColor = System.Drawing.Color.DarkSlateGray }; f.Shown += (a, b) => { f.Activate(); Cursor.Hide(); }; Application.Run(f); } }'
+[IO.File]::WriteAllText("$env:TEMP\game.cs", $source)
+& "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /target:winexe /out:$game /r:System.Windows.Forms.dll /r:System.Drawing.dll "$env:TEMP\game.cs" | Out-Null
+function Prefs { (Get-Content -Raw "$data\profile.json" | ConvertFrom-Json).prefs }
+Check "starts out on another game" ((Prefs).game -ne "CallOfDuty") (Prefs).game
+$g = Start-Process $game -PassThru; Start-Sleep 3
+$b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+[W]::SetCursorPos($b.Width / 2, $b.Height / 2) | Out-Null; [W]::mouse_event(2, 0, 0, 0, [IntPtr]::Zero); [W]::mouse_event(4, 0, 0, 0, [IntPtr]::Zero)
+Shot "stand-in-game"
+Check "finds Call of Duty by itself" (WaitFor 60 { (Prefs).game -eq "CallOfDuty" }) (Prefs).game
+$g.Kill()
+Check "takes the sensitivity from its settings" (WaitFor 75 { (Prefs).game_sens -eq 6.25 }) (Prefs).game_sens
+Check "doesn't watch its screen unless told to" (-not (Prefs).watch_strict)
+$t = Doctor "doctor-after-game"
+Check "the doctor looks at the mouse's DPI" ($t -match "DPI")
+Check "no button stayed held" ($t -notmatch "stayed held" -and -not (Test-Path "$data\clicks.log"))
+
 # Closing only hides it.
 [W]::PostMessageW((Window), 0x10, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null; Start-Sleep 2
 Check "closing the window keeps it learning" ((@(Get-Process CurvePaw).Count -eq 1) -and [W]::IsIconic((Window)))
@@ -172,6 +195,10 @@ Check "the doctor puts the Start menu entry back" (WaitFor 30 { Test-Path $start
 Start-Sleep 5; Shot "doctor-after"
 if (-not $p.HasExited) { $p.Kill() }
 
+# Nothing newer is published than the one being tested.
+$p = Start-Process $installed -ArgumentList "--update" -PassThru; $p.WaitForExit(60000) | Out-Null
+Check "it can read the list of new versions" ($p.ExitCode -eq 0) $p.ExitCode
+
 # An update while it is running: the same file with a changed ending.
 Copy-Item $Exe "$dl\New.exe"
 $s = [IO.File]::OpenWrite("$dl\New.exe"); $s.Seek(0, "End") | Out-Null; $s.Write([byte[]](1..16), 0, 16); $s.Close()
@@ -187,6 +214,21 @@ $p = Start-Process $installed -ArgumentList "--uninstall", "--quiet" -PassThru; 
 Check "everything is removed" (WaitFor 25 { -not (Test-Path (Split-Path $installed)) -and -not (Test-Path $start) -and -not (Test-Path $doctorLink) -and -not (Test-Path $entry) })
 Check "it no longer starts with Windows" ($null -eq (Get-ItemProperty "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run").CurvePaw)
 Check "what it learned is kept" (Test-Path "$data\profile.json")
+
+# An older build updates itself to the one published on GitHub, for real.
+if ($Older) {
+  # Versions up to 0.3.0 don't know Call of Duty, and this can land on one.
+  Get-ChildItem "$data\profile*.json" | ForEach-Object { Set-Content $_ ((Get-Content -Raw $_) -replace '"CallOfDuty"', '"Other"') -NoNewline }
+  Open (Resolve-Path $Older).Path | Out-Null
+  Check "the older one opens" (WaitFor 30 { (Window) -ne [IntPtr]::Zero }); Start-Sleep 3
+  $was = (Get-FileHash $installed).Hash; $v = (Get-ItemProperty $entry).DisplayVersion
+  $p = Start-Process $installed -ArgumentList "--update" -PassThru; $p.WaitForExit(90000) | Out-Null
+  Check "it finds and starts the new version" ($p.ExitCode -eq 2) $p.ExitCode
+  Check "it updates itself and opens again" (WaitFor 60 { $q = @(Get-Process CurvePaw); $q.Count -eq 1 -and $q[0].Path -eq $installed -and (Get-FileHash $installed).Hash -ne $was }) "$v to $((Get-ItemProperty $entry).DisplayVersion), $((Get-FileHash $installed).Hash)"
+  Check "the profile survives that too" ((Get-Content -Raw "$data\profile.json" | ConvertFrom-Json).setup_done)
+  Open $installed 1 | Out-Null
+  $p = Start-Process $installed -ArgumentList "--uninstall", "--quiet" -PassThru; $p.WaitForExit(40000) | Out-Null
+}
 if (Test-Path "$data\crash.log") { Say "--- crash.log`n$(Get-Content -Raw "$data\crash.log")"; Check "no crashes" $false }
 Say "$script:bad failed"
 exit $script:bad
