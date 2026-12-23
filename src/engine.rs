@@ -8,6 +8,7 @@ use crate::clicks::Fault;
 use crate::mouse::{self, Reading};
 use crate::learn::{Evidence, Source, Splitter, Stroke, V2, judge_chain, judge_seen, len, total};
 use crate::rewards::Grade;
+use crate::potential::Try;
 use crate::skills::usual_ms;
 use crate::tuner::{Change, Freedom, Game, Mode, Profile};
 use crate::watch::{Verdict, View};
@@ -73,10 +74,15 @@ impl Uncurve {
         let keep = (-gap / MEMORY_MS).exp();
         self.out = self.out * keep + len(out) / MEMORY_MS;
         // Closes in on the hand speed that gives this pointer speed.
+        let mut g = curve.eval(self.hand);
         for _ in 0..6 {
-            self.hand = (self.hand.max(1e-3) * self.out / curve.eval(self.hand)).sqrt();
+            let was = self.hand.max(1e-3);
+            self.hand = (was * self.out / g).sqrt();
+            g = curve.eval(self.hand);
+            if (self.hand - was).abs() < 1e-3 * was {
+                break;
+            }
         }
-        let g = curve.eval(self.hand);
         [out[0] / g, out[1] / g]
     }
 }
@@ -95,6 +101,12 @@ pub struct Engine {
     side: usize,
     /// View movement the practice screen hasn't used yet.
     turned: V2,
+    /// Clicks it hasn't used yet.
+    presses: Vec<Press>,
+    /// When the practice target appeared.
+    shown_at: f64,
+    /// The first click at it, until the target is hit.
+    first_try: Option<(f64, Try)>,
     splitter: Splitter,
     before: Uncurve,
     chain: Vec<Stroke>,
@@ -119,6 +131,8 @@ pub struct Engine {
     pub playing: Option<Game>,
     /// The sensitivity was read from the game's own settings.
     pub sens_found: Option<f64>,
+    /// So was the field of view.
+    pub fov_found: Option<f64>,
     /// What the mouse last said about itself.
     pub mouse: Option<Reading>,
     /// Measuring with a bank card: sideways counts since the button went down.
@@ -161,6 +175,9 @@ impl Engine {
             practice: false,
             side: 0,
             turned: [0.0; 2],
+            presses: vec![],
+            shown_at: 0.0,
+            first_try: None,
             splitter: Splitter::default(),
             before: Uncurve::default(),
             chain: vec![],
@@ -178,6 +195,7 @@ impl Engine {
             front: None,
             playing: None,
             sens_found: None,
+            fov_found: None,
             measured: None,
             mouse: None,
             measuring: None,
@@ -196,6 +214,7 @@ impl Engine {
     pub fn set_prefs(&mut self, p: crate::tuner::Prefs) {
         self.splitter.set_dpi(p.dpi);
         self.profile.prefs = p;
+        self.profile.dpi_changed();
         self.dirty = true;
     }
 
@@ -215,13 +234,18 @@ impl Engine {
         self.profile.prefs.dpi = dpi;
         self.splitter.set_dpi(dpi);
         self.chain.clear();
-        self.profile.dpi_changed(was);
+        self.profile.dpi_changed();
         self.dirty = true;
     }
 
     /// Writes down a button that stayed held, for the doctor. On its own thread,
     /// so the mouse never waits for the disk.
     pub fn click_fault(&mut self, button: usize, fault: Fault) {
+        // Windows doesn't pass on what happens over some other windows, so
+        // outside games a release that never came means nothing.
+        if fault == Fault::Lost && !self.in_game {
+            return;
+        }
         let since = |t: Instant| t.elapsed().as_secs_f64();
         let line = format!(
             "{} v{}: {} button {}, {}, {}, {:.1} s after the last curve change\n",
@@ -342,6 +366,9 @@ impl Engine {
             };
             self.splitter.push(ev.t_ms, ev.raw, ev.out, curve, &mut done);
             self.collect(done);
+        }
+        if self.practice && ev.left == Some(true) {
+            self.presses.push(Press { t: ev.t_ms, turned: self.turned });
         }
         self.shown_speed = self.shown_speed.max(self.splitter.speed);
         if let Some(down) = ev.left
@@ -577,6 +604,8 @@ impl Engine {
         self.practice = on;
         self.side = 0;
         self.turned = [0.0; 2];
+        self.presses.clear();
+        self.first_try = None;
         self.chain.clear();
         self.held = false;
         self.splitter.set_dpi(self.profile.prefs.dpi);
@@ -587,9 +616,68 @@ impl Engine {
         std::mem::take(&mut self.turned)
     }
 
+    /// Clicks since the last call, each with the view movement before it that
+    /// `take_turn` is about to return.
+    pub fn take_presses(&mut self) -> Vec<Press> {
+        std::mem::take(&mut self.presses)
+    }
+
+    /// Side to side on a wide screen, in degrees, as in the person's game.
+    pub fn fov(&self) -> f64 {
+        let g = self.profile.prefs.game;
+        self.fov_found.filter(|_| g == Game::CallOfDuty).unwrap_or(g.fov())
+    }
+
+    /// Splits the time up to a click into its parts, and keeps the first click
+    /// at each target. Returns that one once the target is hit.
+    pub fn practice_click(&mut self, t: f64, first: bool, hit: bool, kind: usize, far: f64) -> Option<Try> {
+        if first {
+            self.first_try = self.parts(t).map(|parts| (t, Try { kind: kind as u8, parts, usual: usual_ms(far) as f32, hit, extra: 0.0 }));
+        }
+        if !hit {
+            return None;
+        }
+        self.end_try(t)
+    }
+
+    /// Seconds from when the target appeared to a click.
+    pub fn since_shown(&self, t: f64) -> f64 {
+        (t - self.shown_at) / 1000.0
+    }
+
+    /// The target is gone, hit or not.
+    pub fn end_try(&mut self, t: f64) -> Option<Try> {
+        let (at, mut done) = self.first_try.take()?;
+        done.extra = if done.hit { 0.0 } else { (t - at).max(0.0) as f32 };
+        self.profile.potential.add(done);
+        self.dirty = true;
+        Some(done)
+    }
+
+    /// Before moving, the first move, fixing it, and before the click.
+    fn parts(&self, click: f64) -> Option<[f32; 4]> {
+        let moves: Vec<(f64, f64)> = self
+            .chain
+            .iter()
+            .map(|s| (s.at, s.ms))
+            .chain(self.splitter.unfinished().filter(|s| s.1 >= 20.0))
+            .filter(|s| s.0 < click)
+            .map(|(at, ms)| (at, (at + ms).min(click)))
+            .collect();
+        let (first, last) = (moves.first()?, moves.last()?);
+        let wait = first.0 - self.shown_at;
+        // Nobody reacts this fast. The hand was still busy with the last target.
+        if wait < 90.0 {
+            return None;
+        }
+        Some([wait, first.1 - first.0, last.1 - first.1, click - last.1].map(|x| x.max(0.0) as f32))
+    }
+
     /// A new target, and which curve to aim at it with.
     pub fn practice_target(&mut self, offset: Option<V2>, side: usize) {
         self.side = side;
+        self.shown_at = self.now_ms();
+        self.first_try = None;
         self.chain.clear();
         self.splitter.set_target(offset);
     }
@@ -994,7 +1082,12 @@ fn keep_settings_right(shared: Shared) {
             };
             if !busy {
                 let (said, can_ask) = (mouse::read(), mouse::can_ask());
-                let sens = (game == Game::CallOfDuty).then(|| crate::cod::find_sensitivity(&crate::cod::folders())).flatten();
+                let (sens, fov) = if game == Game::CallOfDuty {
+                    let at = crate::cod::folders();
+                    (crate::cod::find_sensitivity(&at), crate::cod::find_fov(&at))
+                } else {
+                    (None, None)
+                };
                 let mut e = lock(&shared);
                 e.mouse_says(said);
                 if !can_ask {
@@ -1009,6 +1102,7 @@ fn keep_settings_right(shared: Shared) {
                     e.dirty = true;
                 }
                 e.sens_found = sens;
+                e.fov_found = fov;
             }
             // The first packet says which mouse it is, so look again soon.
             let known = lock(&shared).mouse.is_some();
@@ -1098,6 +1192,15 @@ pub fn describe(f: Freedom) -> (&'static str, &'static str) {
     }
 }
 
+/// A click on the practice screen, at the moment the mouse said so. The screen
+/// only looks once a frame, and a flick turns several degrees in that time.
+#[derive(Clone, Copy, Debug)]
+pub struct Press {
+    pub t: f64,
+    /// How much of the view movement not used yet came before it.
+    pub turned: V2,
+}
+
 /// A missed practice shot, replayed.
 #[derive(Clone, Copy, Debug)]
 pub struct Replay {
@@ -1165,6 +1268,59 @@ mod tests {
             }
             assert_eq!(e.profile.memory.len(), if learns { 5 } else { 0 });
             assert_eq!(e.profile.habits.clicks, if learns { 5 } else { 0 });
+        }
+    }
+
+    #[test]
+    fn a_shot_is_split_into_its_parts() {
+        let mut p = Profile::default();
+        p.setup_done = true;
+        let mut e = Engine::new(p, temp("parts"));
+        e.driver = DriverState::Live;
+        e.practice_on(true);
+        // The clock runs from when the engine was made, so play a little ahead.
+        for (fix, wait, late) in [(0.0, 200.0, 60.0), (60.0, 320.0, 20.0)] {
+            e.practice_target(Some([480.0, 0.0]), 0);
+            let mut t = (e.shown_at + wait).round();
+            let began = t;
+            flick(&mut e, &mut t, 480.0);
+            if fix > 0.0 {
+                flick(&mut e, &mut t, fix);
+            }
+            for _ in 0..late as u32 {
+                t += 1.0;
+                e.on_mouse(MouseEvent { t_ms: t, curved: true, ..Default::default() });
+            }
+            e.on_mouse(MouseEvent { t_ms: t, left: Some(true), curved: true, ..Default::default() });
+            assert_eq!(e.take_presses().len(), 1);
+            let got = e.practice_click(t, true, true, 1, 480.0).unwrap();
+            let [react, travel, fixing, settle] = got.parts.map(f64::from);
+            assert!((react - wait).abs() < 45.0, "{got:?}");
+            assert!((70.0..=135.0).contains(&travel) && (settle - late).abs() < 40.0, "{got:?}");
+            assert_eq!(fixing > 40.0, fix > 0.0, "{got:?}");
+            assert!((f64::from(got.ms()) - (wait + t - began)).abs() < 1.5);
+            e.practice_target(None, 0);
+        }
+        assert_eq!(e.profile.potential.hits(), 2);
+    }
+
+    #[test]
+    fn a_much_later_shot_is_not_a_fix() {
+        // Turning 80 counts right after a miss is the fix for it. A good while
+        // later it is a new target.
+        for (gap, landed) in [(200.0, true), (900.0, false)] {
+            let mut e = watched();
+            let (mut t, view) = (30_000.0, e.view);
+            flick(&mut e, &mut t, 400.0);
+            let a = shoot(&mut e, &mut t);
+            e.on_look(view, vec![Verdict { t: a, hit: Some(false), sure: 0.7 }]);
+            t += gap;
+            flick(&mut e, &mut t, 80.0);
+            let b = shoot(&mut e, &mut t);
+            e.on_look(view, vec![Verdict { t: b, hit: Some(true), sure: 0.95 }]);
+            let got = e.profile.memory.items();
+            assert_eq!(got.len(), 1);
+            assert_eq!((got[0].landed - 400.0 / 480.0).abs() < 0.04, landed, "{}", got[0].landed);
         }
     }
 

@@ -8,6 +8,7 @@ pub mod engine;
 pub mod install;
 pub mod learn;
 pub mod mouse;
+pub mod potential;
 pub mod practice;
 pub mod skills;
 pub mod tuner;

@@ -110,6 +110,9 @@ pub struct Evidence {
     pub clip: u32,
     /// Lowered when the person changes the curve by hand or a change is undone.
     pub trust: f32,
+    /// What the mouse was set to. Zero in profiles from before 0.5.0.
+    #[serde(default)]
+    dpi: f32,
 }
 
 impl Evidence {
@@ -180,6 +183,7 @@ pub struct Splitter {
     /// Counts for the same hand movement, against an 800 DPI mouse.
     fineness: f64,
     bin_start: Option<f64>,
+    /// The same clock as the packets, so strokes can be placed among clicks.
     clock: f64,
     cur: Bin,
     ring: [Bin; KERNEL.len()],
@@ -242,7 +246,10 @@ impl Splitter {
 
     /// Moves time forward. Safe to call with no movement.
     pub fn advance(&mut self, t: f64, curve: &Curve, done: &mut Vec<Stroke>) {
-        let start = *self.bin_start.get_or_insert(t);
+        let start = *self.bin_start.get_or_insert_with(|| {
+            self.clock = t;
+            t
+        });
         if t < start {
             return;
         }
@@ -257,12 +264,20 @@ impl Splitter {
         self.bin_start = Some(start + steps as f64 * BIN_MS);
     }
 
+    /// Strokes not reported yet: when each began, and its length so far.
+    pub fn unfinished(&self) -> impl Iterator<Item = (f64, f64)> + '_ {
+        self.ended.iter().chain(&self.open).map(|o| (o.s.at, o.s.ms))
+    }
+
     /// Closes the stroke in progress, as a click does.
     pub fn finish(&mut self, curve: &Curve, done: &mut Vec<Stroke>) {
+        // These steps only flush what is already in. No time passes.
+        let now = self.clock;
         for _ in 0..=MID {
             let bin = std::mem::take(&mut self.cur);
             self.step(bin, curve, done);
         }
+        self.clock = now;
         self.close(done);
         self.settle(0, done);
     }
@@ -406,6 +421,7 @@ impl Stroke {
             seen: false,
             clip: 0,
             trust: 1.0,
+            dpi: dpi as f32,
         })
     }
 
@@ -480,13 +496,51 @@ pub type Habit = [f64; 4];
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Memory {
     items: Vec<Evidence>,
+    /// What the mouse is set to now.
+    #[serde(skip)]
+    dpi: f64,
 }
 
 const PER_ZONE: usize = 400;
 /// Strokes, within a zone, after which evidence counts half.
 const HALF_LIFE: f64 = 150.0;
 
+/// What a shot still counts for at another DPI, where the same counts mean
+/// another hand speed.
+const OTHER_DPI: f64 = 0.3;
+/// However often the curve is changed by hand, a shot keeps saying this much.
+const LEAST_TRUST: f32 = 0.1;
+
 impl Memory {
+    /// Shots made at another DPI count less for as long as it is set to this
+    /// one. Nothing is thrown away, so switching between two mice, or a mouse
+    /// that starts up on another setting, costs nothing once it is back.
+    pub fn set_dpi(&mut self, dpi: f64) {
+        self.dpi = dpi;
+    }
+
+    fn weight(&self, e: &Evidence) -> f64 {
+        let same = self.dpi <= 0.0 || e.dpi <= 0.0 || (0.9..=1.11).contains(&(self.dpi / f64::from(e.dpi)));
+        f64::from(e.trust) * if same { 1.0 } else { OTHER_DPI }
+    }
+
+    /// Before 0.5.0 every change of DPI took away most of what each shot was
+    /// worth, for good, and changing back took it again. This gives it back.
+    pub fn repair(&mut self, dpi: f64) {
+        for e in self.items.iter_mut().filter(|e| e.dpi <= 0.0) {
+            e.dpi = dpi as f32;
+            // There and back again was 0.3 twice.
+            while e.trust > 0.0 && e.trust < 0.0901 {
+                e.trust = (e.trust / 0.09).min(1.0);
+            }
+        }
+    }
+
+    /// Shots' worth of evidence, after everything that lowers what one counts.
+    pub fn worth(&self) -> f64 {
+        self.items.iter().map(|e| self.weight(e)).sum()
+    }
+
     /// How far this person usually goes before correcting. Each kind of evidence
     /// has its own, because each is off in its own way. Differences from the
     /// habit are what the curve should fix. The habit itself is just how they
@@ -500,7 +554,7 @@ impl Memory {
                 let (mut sum, mut weight) = (usual * 25.0, 25.0);
                 for e in &mine {
                     let v = f64::from(e.landed).ln();
-                    let w = f64::from(e.trust) * (0.15 / (v - at).abs().max(0.15));
+                    let w = self.weight(e) * (0.15 / (v - at).abs().max(0.15));
                     sum += w * v;
                     weight += w;
                 }
@@ -519,7 +573,7 @@ impl Memory {
         let habits = self.habits();
         let (mut good, mut all, mut n) = (0.0, 0.0, 0);
         for e in self.items.iter().filter(|e| e.source != Source::Video) {
-            let w = f64::from(e.trust) / (e.spread() * e.spread());
+            let w = self.weight(e) / (e.spread() * e.spread());
             let off = e.landed_on(&knots).ln() - habits[e.group()];
             // A soft edge, so one stroke can't flip the answer.
             good += w / (1.0 + (off.abs() / 0.10).powi(6));
@@ -557,7 +611,7 @@ impl Memory {
     }
     pub fn discount(&mut self, last: usize, by: f32) {
         let from = self.items.len().saturating_sub(last);
-        self.items[from..].iter_mut().for_each(|e| e.trust *= by);
+        self.items[from..].iter_mut().for_each(|e| e.trust = (e.trust * by).max(e.trust.min(LEAST_TRUST)));
     }
     pub fn zone(&self, z: Zone) -> impl Iterator<Item = &Evidence> {
         self.items.iter().filter(move |e| e.zone == z)
@@ -569,6 +623,8 @@ pub struct Fit {
     pub shift: [f64; KNOTS],
     /// How sure the fit is, 0 (no evidence) to 1.
     pub sure: [f64; KNOTS],
+    /// How far off `shift` may well be, as a log ratio.
+    pub give: [f64; KNOTS],
 }
 
 /// Best curve given the one the person asked for and what their strokes show.
@@ -612,7 +668,7 @@ pub fn fit(wanted: &Curve, mem: &Memory, reach: f64) -> Fit {
             let s = e.spread();
             let off = ((resid - pred) / s).abs();
             let calm = if off > 1.5 { 1.5 / off } else { 1.0 };
-            let g = age * e.trust as f64 * calm / (s * s);
+            let g = age * mem.weight(e) * calm / (s * s);
             for i in 0..KNOTS {
                 let wi = e.w[i] as f64;
                 if wi == 0.0 {
@@ -632,6 +688,7 @@ pub fn fit(wanted: &Curve, mem: &Memory, reach: f64) -> Fit {
         sure: std::array::from_fn(|i| {
             (1.0 - (cov[i][i].max(0.0) / prior[i][i]).sqrt()).clamp(0.0, 1.0)
         }),
+        give: std::array::from_fn(|i| cov[i][i].max(0.0).sqrt()),
     }
 }
 
@@ -686,6 +743,43 @@ mod tests {
         let f = fit(&Curve::default(), &Memory::default(), 0.2);
         assert!(f.shift.iter().all(|v| v.abs() < 1e-12));
         assert!(f.sure.iter().all(|v| *v < 1e-6));
+    }
+
+    fn shots(n: usize, dpi: f64) -> Memory {
+        let mut m = Memory::default();
+        let s = Stroke { raw: [100.0, 0.0], out: [90.0, 0.0], path: 100.0, peak: 3.0, at: 0.0, ms: 100.0, needed: None, w: std::array::from_fn(|i| f64::from(i == 5)), used: 0.0 };
+        (0..n).for_each(|_| m.push(s.judge([100.0, 0.0], Source::Game, dpi).unwrap()));
+        m.set_dpi(dpi);
+        m
+    }
+
+    #[test]
+    fn switching_mice_and_back_forgets_nothing() {
+        let mut m = shots(100, 3200.0);
+        for _ in 0..20 {
+            m.set_dpi(800.0);
+            assert!((m.worth() - 30.0).abs() < 1e-3);
+            m.set_dpi(3200.0);
+            assert!((m.worth() - 100.0).abs() < 1e-3);
+        }
+        // Changing the curve by hand again and again leaves something too.
+        (0..50).for_each(|_| m.discount(100, 0.3));
+        assert!(m.worth() > 9.9);
+    }
+
+    #[test]
+    fn what_older_versions_lost_comes_back() {
+        let mut m = shots(4, 3200.0);
+        for (e, (was, _)) in m.items.iter_mut().zip([(0.3f32.powi(18), 1.0), (0.6 * 0.3f32.powi(8), 0.6), (0.6, 0.6), (0.3, 0.3)]) {
+            (e.trust, e.dpi) = (was, 0.0);
+        }
+        m.repair(3200.0);
+        let got: Vec<f32> = m.items.iter().map(|e| (e.trust * 100.0).round() / 100.0).collect();
+        assert_eq!(got, [1.0, 0.6, 0.6, 0.3]);
+        // Only once: new shots that count little stay that way.
+        m.items[0].trust = 0.05;
+        m.repair(3200.0);
+        assert_eq!(m.items[0].trust, 0.05);
     }
 
     #[test]

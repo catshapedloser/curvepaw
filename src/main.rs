@@ -35,7 +35,10 @@ fn main() -> eframe::Result {
     let minimized = std::env::args().any(|a| a == "--minimized") && profile.setup_done;
     let shared = Arc::new(Mutex::new(engine::Engine::new(profile, dir)));
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")).unwrap_or_default();
-    let options = eframe::NativeOptions {
+    // Test pictures must not get in anyone's way: off the screen, never in
+    // front, and with nothing listening to the mouse.
+    let picture = cfg!(debug_assertions) && std::env::var_os("CURVEPAW_SHOT").is_some();
+    let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("CurvePaw")
             .with_icon(icon)
@@ -44,13 +47,18 @@ fn main() -> eframe::Result {
             .with_active(!minimized),
         ..Default::default()
     };
+    if picture {
+        options.viewport = options.viewport.with_active(false).with_taskbar(false).with_position([-8000.0, -8000.0]);
+    }
     let result = eframe::run_native(
         "CurvePaw",
         options,
         Box::new(move |cc| {
             ui::install(&cc.egui_ctx);
             // Only now that the window library has set itself up.
-            engine::start(&shared);
+            if !picture {
+                engine::start(&shared);
+            }
             let (ctx, s) = (cc.egui_ctx.clone(), shared.clone());
             windows::when_asked_to_quit(move || {
                 QUIT.store(true, std::sync::atomic::Ordering::Relaxed);

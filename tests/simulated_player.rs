@@ -490,3 +490,71 @@ fn cost() {
     }
     println!("8000 Hz mouse: {:.2}% of one core", t.elapsed().as_secs_f64());
 }
+
+/// What a curve is really like to aim with, held still: how far off the first
+/// move lands (typical, as a log), moves needed a shot, and milliseconds a shot.
+fn score(curve: &Curve, ideal: &Curve, seed: u64) -> (f64, f64, f64) {
+    let mut p = Profile::default();
+    p.active = curve.clone();
+    let mut s = Splitter::default();
+    let mut who = Player { ideal: ideal.clone(), rng: Rng(seed * 31 + 7), noise: 0.20, habit: 0.93, t: 0.0, carry: [0.0; 2], last_packet: 0.0, busy: false };
+    let (mut off, mut n, began) = (0.0, 0.0, who.t);
+    for _ in 0..2500 {
+        let d = 15.0 * 80f64.powf(who.rng.unit());
+        let a = std::f64::consts::TAU * who.rng.unit();
+        let first = who.shoot([d * a.cos(), d * a.sin()], &mut p, &mut s, false);
+        off += first.max(0.05).ln().powi(2);
+        n += 1.0;
+    }
+    ((off / n).sqrt(), p.habits.strokes as f64 / n, (who.t - began) / n)
+}
+
+/// How far the curve wanders for someone it already fits, with the scatter a
+/// real player has (landings spread by about 20%), and how far one that is off
+/// still has to go. Wander is distance travelled, so back and forth counts.
+#[test]
+fn a_real_players_scatter_does_not_shake_the_curve() {
+    let run = |ideal: Curve, seed: u64| {
+        let mut p = Profile::default();
+        let mut s = Splitter::default();
+        let mut who = Player { ideal: ideal.clone(), rng: Rng(seed), noise: 0.20, habit: 0.93, t: 0.0, carry: [0.0; 2], last_packet: 0.0, busy: false };
+        let (mut changes, mut travelled, mut off) = (0, 0.0, vec![]);
+        for n in 0..4000 {
+            let d = 15.0 * 80f64.powf(who.rng.unit());
+            let a = std::f64::consts::TAU * who.rng.unit();
+            who.shoot([d * a.cos(), d * a.sin()], &mut p, &mut s, false);
+            if n % 10 == 9 && let Some(c) = p.next_change() {
+                changes += 1;
+                travelled += curve_gap(&c.curve, &p.active);
+                p.accept(c);
+            }
+            if n >= 2000 && n % 10 == 9 {
+                off.push(curve_gap(&p.active, &ideal));
+            }
+        }
+        let start = score(&Curve::default(), &ideal, seed);
+        let end = score(&p.active, &ideal, seed);
+        println!("  aim: start miss {:.4} moves {:.3} ms {:.0} | tuned miss {:.4} moves {:.3} ms {:.0}", start.0, start.1, start.2, end.0, end.1, end.2);
+        let signed: Vec<String> = [0.5, 1.0, 2.0, 4.0, 8.0, 12.0, 20.0, 40.0].iter().map(|s| format!("{s}:{:+.0}%", (p.active.eval(*s) / ideal.eval(*s) - 1.0) * 100.0)).collect();
+        println!("  ends {} habit {:?}", signed.join(" "), p.memory.habits().map(|h| (h.exp() * 1000.0).round() / 1000.0));
+        (changes, travelled, off.iter().sum::<f64>() / off.len() as f64)
+    };
+    let all: Vec<_> = std::thread::scope(|on| {
+        let each: Vec<_> = (1..=6u64)
+            .map(|seed| on.spawn(move || (run(Curve::default(), seed * 7919), run(Curve::default().scaled(|x| if x < 10.0 { 0.80 } else { 1.20 }), seed * 104729))))
+            .collect();
+        each.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    let mut sum = [0.0; 5];
+    for ((c, t, o), (c2, _, o2)) in all {
+        println!("fits: {c} changes, travelled {t:.3}, off {o:.3} | 20% off: {c2} changes, still off {o2:.3}");
+        for (s, v) in sum.iter_mut().zip([c as f64, t, o, c2 as f64, o2]) {
+            *s += v / 6.0;
+        }
+    }
+    println!("STEADY mean: fits: {:.0} changes, travelled {:.3}, off {:.3} | 20% off: {:.0} changes, still off {:.3}", sum[0], sum[1], sum[2], sum[3], sum[4]);
+    // Version 0.4.1 made 120 changes here and travelled 0.19, for the same aim.
+    assert!(sum[0] < 105.0 && sum[1] < 0.17, "it fidgets");
+    // Standing still must not come at the price of learning.
+    assert!(sum[2] < 0.09 && sum[4] < 0.13, "it stopped learning");
+}

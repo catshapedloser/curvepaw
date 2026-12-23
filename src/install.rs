@@ -201,7 +201,7 @@ mod imp {
     fn running() -> bool {
         // SAFETY: opens and closes a handle by name.
         unsafe {
-            let h = OpenMutexW(PROCESS_SYNCHRONIZE, 0, wide("CurvePawRunning").as_ptr());
+            let h = OpenMutexW(PROCESS_SYNCHRONIZE, 0, wide(&crate::windows::own_name("CurvePawRunning")).as_ptr());
             if h.is_null() {
                 return false;
             }
@@ -217,7 +217,7 @@ mod imp {
         }
         // SAFETY: opens, signals and closes one event.
         unsafe {
-            let h = OpenEventW(EVENT_MODIFY_STATE, 0, wide("CurvePawQuit").as_ptr());
+            let h = OpenEventW(EVENT_MODIFY_STATE, 0, wide(&crate::windows::own_name("CurvePawQuit")).as_ptr());
             if !h.is_null() {
                 SetEvent(h);
                 CloseHandle(h);
@@ -729,6 +729,17 @@ pub use other::*;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Windows shows these in the file's properties. Made from app.rc by hand,
+    /// so they are easy to forget.
+    #[test]
+    fn the_file_details_have_this_version() {
+        let v = env!("CARGO_PKG_VERSION");
+        let wide: Vec<u8> = v.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
+        let res = include_bytes!("../assets/app.res");
+        assert_eq!(res.windows(wide.len()).filter(|w| *w == wide).count(), 2, "run release.sh or rc.exe on assets/app.rc");
+        assert!(include_str!("../assets/app.rc").contains(&format!("FILEVERSION {},0", v.replace('.', ","))));
+    }
 
     #[test]
     fn versions_compare_by_number() {

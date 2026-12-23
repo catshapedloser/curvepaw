@@ -179,6 +179,10 @@ mod sys {
     }
 
     pub fn check() -> Result<(), Problem> {
+        // For trying things out without touching the mouse.
+        if std::env::var_os("CURVEPAW_NO_DRIVER").is_some() {
+            return Err(Problem::Missing);
+        }
         let mut v = [0u8; 12];
         control(VERSION, &[], &mut v)?;
         let g = |i: usize| i32::from_le_bytes(v[i * 4..i * 4 + 4].try_into().unwrap());

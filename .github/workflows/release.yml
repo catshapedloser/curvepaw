@@ -1,0 +1,26 @@
+name: Release
+# Push a tag such as v0.5.0. The app is tested on this machine from install to
+# removal, and only that same file is published.
+on:
+  push: { tags: ["v*.*.*"] }
+permissions: { contents: write }
+jobs:
+  release:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: The tag and the version agree
+        run: |
+          $v = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
+          if ("v$v" -ne $env:GITHUB_REF_NAME) { throw "Cargo.toml says $v, and the tag says $env:GITHUB_REF_NAME" }
+      - run: cargo test --release
+      - run: cargo build --release
+      - run: ./tests/software-graphics.ps1
+      - run: ./tests/windows.ps1 -Exe target\release\CurvePaw.exe -Out results
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with: { name: results, path: results }
+      # Not a prerelease, so the download link in the README always finds it.
+      - run: gh release create $env:GITHUB_REF_NAME target\release\CurvePaw.exe --title "CurvePaw $env:GITHUB_REF_NAME" --generate-notes --verify-tag --latest
+        env: { GH_TOKEN: "${{ github.token }}" }

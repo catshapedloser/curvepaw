@@ -325,15 +325,22 @@ mod imp {
     /// A game with a strict anti-cheat is open, even in the background, or this
     /// app's own window is in front.
     pub fn in_use() -> bool {
+        // SAFETY: only fills a local.
+        let front = unsafe {
+            let mut front = 0;
+            GetWindowThreadProcessId(GetForegroundWindow(), &mut front);
+            front
+        };
+        front == std::process::id() || strict_game_open()
+    }
+
+    /// A game with a strict anti-cheat is open, even in the background. Goes by
+    /// Windows' own list, and says yes when that can't be read.
+    pub fn strict_game_open() -> bool {
         use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
         use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
         // SAFETY: the entry's size is set as required, and the list is closed once.
         unsafe {
-            let mut front = 0;
-            GetWindowThreadProcessId(GetForegroundWindow(), &mut front);
-            if front == std::process::id() {
-                return true;
-            }
             let list = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
             if list == INVALID_HANDLE_VALUE {
                 return true;
@@ -387,12 +394,21 @@ mod imp {
         unsafe { MessageBoxW(null_mut(), wide(text).as_ptr(), wide("CurvePaw").as_ptr(), MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND) == IDYES }
     }
 
+    /// A copy with a data folder of its own is a separate app. It must not find,
+    /// close or be closed by the one that is installed.
+    pub fn own_name(base: &str) -> String {
+        match std::env::var_os("CURVEPAW_DATA") {
+            Some(d) => base.to_owned() + "-" + &d.to_string_lossy().replace(['\\', '/', ':'], "_"),
+            None => base.to_owned(),
+        }
+    }
+
     /// Runs `then` when an update or the uninstaller needs this copy to close.
     pub fn when_asked_to_quit(then: impl FnOnce() + Send + 'static) {
         std::thread::spawn(move || {
             // SAFETY: waits on an event this thread made and keeps.
             unsafe {
-                let h = CreateEventW(null(), 0, 0, wide("CurvePawQuit").as_ptr());
+                let h = CreateEventW(null(), 0, 0, wide(&own_name("CurvePawQuit")).as_ptr());
                 if !h.is_null() && WaitForSingleObject(h, INFINITE) == 0 {
                     then();
                 }
@@ -529,7 +545,7 @@ mod imp {
 
     /// Points the startup entry at this file if the app was moved.
     pub fn repair_startup() {
-        if starts_with_windows() && startup_command().is_ok_and(|c| run_value() != Some(c)) {
+        if std::env::var_os("CURVEPAW_DATA").is_none() && starts_with_windows() && startup_command().is_ok_and(|c| run_value() != Some(c)) {
             set_start_with_windows(true).ok();
         }
     }
@@ -538,7 +554,7 @@ mod imp {
     pub fn only_copy() -> bool {
         // SAFETY: the handle is kept open on purpose until the app exits.
         unsafe {
-            CreateMutexW(null(), 0, wide("CurvePawRunning").as_ptr());
+            CreateMutexW(null(), 0, wide(&own_name("CurvePawRunning")).as_ptr());
             if GetLastError() != ERROR_ALREADY_EXISTS {
                 return true;
             }
@@ -570,6 +586,9 @@ mod other {
         None
     }
     pub fn in_use() -> bool {
+        false
+    }
+    pub fn strict_game_open() -> bool {
         false
     }
     pub fn run_quietly() {}

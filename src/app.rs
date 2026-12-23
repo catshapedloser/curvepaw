@@ -6,6 +6,7 @@ use crate::driver::{self, Problem};
 use crate::engine::{self, DriverState, Shared, lock};
 use crate::install::{self, Driver, Pin, PinJob};
 use crate::learn::Zone;
+use crate::potential::{ENOUGH, PARTS, Potential};
 use crate::practice::Practice;
 use crate::skills::{LEVELS, SKILLS};
 use crate::tuner::{Advice, Focus, Freedom, Game, Habits, Mode, Origin, Prefs};
@@ -1017,6 +1018,12 @@ impl App {
             section(ui, &t.title);
             ui.label(t.why);
         }
+        section(ui, "Aim you already have");
+        hidden_rows(ui, &p.potential);
+        section(ui, "Aim check");
+        if self.check_rows(ui, &p.potential) {
+            self.practice = Some(Practice::check(self.shared.clone(), ui.ctx()));
+        }
         let r = &p.rewards;
         if r.rounds > 0 {
             section(ui, "Your bests");
@@ -1084,6 +1091,23 @@ impl App {
                 ui.label(&p.last_test);
             }
         }
+    }
+
+    /// True when a check was asked for.
+    fn check_rows(&self, ui: &mut Ui, p: &Potential) -> bool {
+        note(ui, "A minute of targets that never change, so you can tell real improvement from luck. Once or twice a week is plenty.");
+        ui.add_space(4.0);
+        let start = button(ui, "Start aim check", true).clicked();
+        ui.add_space(4.0);
+        for c in p.checks.iter().rev().take(5) {
+            let [a, b, w] = c.seconds;
+            let when = ago(crate::tuner::unix_now().saturating_sub(c.unix));
+            ui.label(format!("{when}: small {a:.2} s, medium {b:.2} s, wide {w:.2} s, {:.0}% first click, {:.0}% tracking", c.first * 100.0, c.track * 100.0));
+        }
+        if let Some(g) = p.progress() {
+            ui.label(RichText::new(g.words()).color(if g.real() && g.quicker > 0.0 { GREEN } else { TEXT }));
+        }
+        start
     }
 
     fn history(&mut self, ui: &mut Ui) {
@@ -1449,8 +1473,9 @@ impl eframe::App for App {
                 p.show(ui);
             }
             if p.finished {
+                self.page = if p.is_check() { Page::Aim } else { Page::Curve };
                 self.practice = None;
-                self.page = Page::Curve;
+                self.page_copy = None;
             }
             return;
         }
@@ -1458,7 +1483,23 @@ impl eframe::App for App {
         self.look_in();
         self.clip_finished();
         // Enough to keep the speed bar and status fresh without using the CPU.
-        ctx.request_repaint_after(Duration::from_millis(if lock(&self.shared).in_game { 2000 } else if !ctx.input(|i| i.focused) { 250 } else if lively() { 16 } else { 50 }));
+        // Full speed only while the hand moves. Clicks and hovering wake it anyway.
+        let (in_game, moving) = {
+            let e = lock(&self.shared);
+            (e.in_game, e.shown_speed > 0.05)
+        };
+        let wait = if in_game {
+            2000
+        } else if !ctx.input(|i| i.focused) {
+            250
+        } else if !lively() {
+            50
+        } else if moving {
+            16
+        } else {
+            33
+        };
+        ctx.request_repaint_after(Duration::from_millis(wait));
 
         if !matches!(self.page, Page::Setup(_)) {
             egui::Panel::top("menu")
@@ -1579,6 +1620,7 @@ fn ago(s: u64) -> String {
         0..60 => "Just now".into(),
         60..3600 => format!("{} min ago", s / 60),
         3600..86400 => format!("{} h ago", s / 3600),
+        86400..172_800 => "Yesterday".into(),
         _ => format!("{} days ago", s / 86400),
     }
 }
@@ -1609,6 +1651,29 @@ fn shape_card(ui: &mut Ui, picked: bool, s: Preset) -> bool {
     p.text(rect.min + vec2(128.0, 13.0), Align2::LEFT_TOP, s.name(), bold(12.5), if picked { YELLOW } else { TEXT });
     p.text(rect.min + vec2(128.0, 33.0), Align2::LEFT_TOP, s.about(), FontId::proportional(12.5), DIM);
     r.clicked()
+}
+
+/// Where this person's quick hits save time over their others.
+fn hidden_rows(ui: &mut Ui, p: &Potential) {
+    let Some(h) = p.hidden() else {
+        note(ui, format!("Your best shots show what you can already do. {} of {ENOUGH} practice hits so far.", p.hits().min(ENOUGH)));
+        return;
+    };
+    ui.label(format!("A quick hit takes you {:.0} ms and the others {:.0} ms. This is where the difference comes from:", h.quick, h.others));
+    let most = h.saved.iter().fold(1.0f32, |a, b| a.max(*b));
+    for (i, (name, saved)) in PARTS.iter().zip(h.saved).enumerate() {
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
+        let (paint, y) = (ui.painter(), rect.center().y);
+        let best = i == h.most();
+        paint.text(pos2(rect.left(), y), Align2::LEFT_CENTER, name, bold(14.0), if best { TEXT } else { DIM });
+        let bar = Rect::from_min_max(pos2(rect.left() + 130.0, y - 5.0), pos2(rect.right() - 150.0, y + 5.0));
+        cells(paint, bar, (saved / most).clamp(0.0, 1.0), None, if best { YELLOW } else { SLOW });
+        let text = if saved >= 1.0 { format!("{saved:.0} ms to gain") } else { "nothing to gain".into() };
+        paint.text(pos2(bar.right() + 12.0, y), Align2::LEFT_CENTER, text, FontId::proportional(12.5), if best { TEXT } else { DIM });
+    }
+    if let Some(s) = p.coach() {
+        ui.label(s);
+    }
 }
 
 fn skill_row(ui: &mut Ui, name: &str, s: &crate::skills::Skill, color: Color32) {
@@ -1678,6 +1743,16 @@ pub fn demo(app: &mut App, page: &str) {
         e.profile.habits.flick_peak = 96.0;
         e.profile.habits.strokes_per_click = 2.1;
         e.profile.habits.wobble = 0.11;
+        for i in 0..120u16 {
+            let (kind, k) = ((i % 3) as u8, f32::from(i * 37 % 41) / 41.0);
+            let far = [1.0, 1.4, 1.9][usize::from(kind)];
+            let hit = i % 5 != 0;
+            e.profile.potential.add(crate::potential::Try { kind, parts: [190.0 + 30.0 * k, 90.0 * far, 60.0 * k, 50.0 + 170.0 * k], usual: 300.0 * far, hit, extra: if hit { 0.0 } else { 380.0 } });
+        }
+        for (days, s) in [(16u64, 1.1), (12, 1.0), (5, 0.93), (1, 0.84)] {
+            let times = std::array::from_fn(|k| (0..12).map(|i| [0.62, 0.74, 0.95][k] * s * (0.9 + 0.02 * f64::from(i))).collect());
+            e.profile.potential.checked(crate::potential::Check::new(crate::tuner::unix_now() - days * 86400, &times, 0.78, 0.58));
+        }
         let r = &mut e.profile.rewards;
         (r.points, r.rounds, r.best_round, r.best_streak, r.best_hold, r.best_pace, r.clean, r.days) = (18240, 31, 731, 19, 5.2, 0.46, 412, 6);
         (r.game_hits, r.game_misses) = (214, 141);
