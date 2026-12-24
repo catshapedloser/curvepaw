@@ -5,6 +5,7 @@ pub mod curve;
 pub mod doctor;
 pub mod driver;
 pub mod engine;
+pub mod games;
 pub mod install;
 pub mod learn;
 pub mod mouse;

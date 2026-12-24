@@ -1,6 +1,6 @@
 [package]
 name = "curvepaw"
-version = "0.5.0"
+version = "0.5.1"
 edition = "2024"
 description = "Mouse sensitivity curve editor that learns how you aim and tunes the curve to you"
 license = "MIT"

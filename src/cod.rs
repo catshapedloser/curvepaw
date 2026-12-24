@@ -24,22 +24,23 @@ fn setting(text: &str, names: &[&str], fits: std::ops::RangeInclusive<f64>) -> O
 
 /// Looks in the newest files first, since each year's game has its own and
 /// accounts have their own folders.
-fn find(dirs: &[PathBuf], names: &[&str], fits: std::ops::RangeInclusive<f64>) -> Option<f64> {
+fn find(dirs: &[PathBuf], names: &[&str], fits: std::ops::RangeInclusive<f64>) -> Option<(f64, SystemTime)> {
     let mut files: Vec<(SystemTime, PathBuf)> = vec![];
     for d in dirs {
         collect(d, 2, &mut files);
     }
     files.sort_by_key(|f| std::cmp::Reverse(f.0));
-    files.iter().take(40).find_map(|f| setting(&String::from_utf8_lossy(&std::fs::read(&f.1).ok()?), names, fits.clone()))
+    files.iter().take(40).find_map(|f| Some((setting(&String::from_utf8_lossy(&std::fs::read(&f.1).ok()?), names, fits.clone())?, f.0)))
 }
 
-pub fn find_sensitivity(dirs: &[PathBuf]) -> Option<f64> {
+/// The sensitivity, and when that file last changed.
+pub fn find_sensitivity(dirs: &[PathBuf]) -> Option<(f64, SystemTime)> {
     find(dirs, &NAMES, 0.01..=100.0)
 }
 
 /// Degrees from side to side on a wide screen.
 pub fn find_fov(dirs: &[PathBuf]) -> Option<f64> {
-    find(dirs, &["fov"], 50.0..=140.0)
+    find(dirs, &["fov"], 50.0..=140.0).map(|f| f.0)
 }
 
 fn collect(dir: &Path, deeper: u32, out: &mut Vec<(SystemTime, PathBuf)>) {
@@ -81,15 +82,15 @@ mod tests {
         std::fs::write(d.join("s.1.0.cod24.txt0"), "MouseHorizontalSensibility:0.0 = \"3.5\"\n").unwrap();
         let old = SystemTime::now() - std::time::Duration::from_secs(9000);
         std::fs::File::options().write(true).open(d.join("s.1.0.cod24.txt0")).unwrap().set_modified(old).unwrap();
-        assert_eq!(find_sensitivity(&[d.clone()]), Some(3.5));
+        assert_eq!(find_sensitivity(&[d.clone()]).map(|f| f.0), Some(3.5));
         std::fs::write(me.join("g.cod26.1.0.l.txt"), "// Mouse\r\nMouseInvert@0;1;2 = false\r\nMouseHorizontalSensibility@0;4;5 = 6.250000 // 0.01 to 100\r\n").unwrap();
-        assert_eq!(find_sensitivity(&[d.clone()]), Some(6.25));
+        assert_eq!(find_sensitivity(&[d.clone()]).map(|f| f.0), Some(6.25));
         assert_eq!(find_fov(&[d.clone()]), None);
         std::fs::write(d.join("s.1.0.cod24.txt1"), "Fov@0;1;2 = 105.000000 // 60 to 120\nFovAds@0 = 1\n").unwrap();
         assert_eq!(find_fov(&[d.clone()]), Some(105.0));
         // Files without it, or with nonsense, are passed over.
         std::fs::write(me.join("g.cod26.1.0.l.txt"), "MouseHorizontalSensibility@0 = lots\n").unwrap();
-        assert_eq!(find_sensitivity(&[d.clone()]), Some(3.5));
+        assert_eq!(find_sensitivity(&[d.clone()]).map(|f| f.0), Some(3.5));
         std::fs::remove_dir_all(d).ok();
     }
 }

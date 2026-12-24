@@ -21,6 +21,8 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Page {
     Curve,
+    /// The whole setup on one page, for the first time.
+    Quick,
     Setup(usize),
     Aim,
     History,
@@ -79,6 +81,8 @@ pub struct App {
     with_windows: bool,
     want_pin: bool,
     want_driver: bool,
+    /// When the page after setup came up.
+    ready_at: Option<Instant>,
     pin_job: Option<PinJob>,
     pin_asked: Instant,
     pin: Option<Pin>,
@@ -109,13 +113,28 @@ pub struct App {
 
 impl App {
     pub fn new(shared: Shared) -> Self {
-        let (curve, done, prefs, told) = {
-            let e = lock(&shared);
-            (e.profile.active.clone(), e.profile.setup_done, e.profile.prefs.clone(), e.profile.versions.last().map_or(0, |v| v.unix as usize))
+        let (curve, done, mut prefs, told, greet) = {
+            let mut e = lock(&shared);
+            let greet = e.profile.greet;
+            // Opened again before the restart: the good news is still to come.
+            if greet && install::driver_state() != Driver::Restart {
+                e.profile.greet = false;
+                e.touch();
+            }
+            (e.profile.active.clone(), e.profile.setup_done, e.profile.prefs.clone(), e.profile.versions.last().map_or(0, |v| v.unix as usize), greet)
         };
+        if !done {
+            easy_start(&mut prefs);
+            let found = crate::games::Places::here().look();
+            if let Some(f) = found.first() {
+                prefs.play(f.game);
+                prefs.set_sens(f.sens);
+            }
+            lock(&shared).sens_found = found;
+        }
         Self {
             shared,
-            page: if done { Page::Curve } else { Page::Setup(0) },
+            page: if greet { Page::Setup(STEPS) } else if done { Page::Curve } else { Page::Quick },
             draft: curve.clone(),
             base: curve,
             undo: vec![],
@@ -124,9 +143,10 @@ impl App {
             flow: 0.0,
             menu_at: None,
             answers: prefs,
-            with_windows: true,
+            with_windows: !done || windows::starts_with_windows(),
             want_pin: true,
-            want_driver: true,
+            want_driver: !done,
+            ready_at: None,
             pin_job: None,
             pin_asked: Instant::now(),
             pin: None,
@@ -762,8 +782,45 @@ impl App {
 
     // Setup questions.
 
+    /// All most people ever see of setup: three things to check, one button.
+    fn quick(&mut self, ui: &mut Ui) {
+        let driver = matches!(self.driver_needs(), Driver::Missing | Driver::Other) && install::is_x64();
+        let told = lock(&self.shared).mouse.is_some();
+        title(ui, "Let's set up your aim");
+        note(ui, "I filled in what I could find. Fix anything that's wrong.");
+        ui.add_space(12.0);
+        mouse_and_game(ui, &mut self.answers, &self.shared);
+        ui.add_space(4.0);
+        if !told {
+            note(ui, "Don't know your DPI? Leave it. You can change it later under Options, Mouse and game.");
+        }
+        ui.add_space(12.0);
+        ui.checkbox(&mut self.answers.watch, "Watch my games to see which shots hit");
+        note(ui, "Optional. It helps a little, but some anti-cheats look for programs that read the screen. Without it, I learn from your mouse.");
+        ui.add_space(14.0);
+        section(ui, "What happens next");
+        ui.label("Your mouse starts out close to how it feels now. Then it changes in tiny steps, as I learn how you aim.");
+        ui.label(if driver {
+            "Windows asks for permission once, for the free mouse driver from Raw Accel. Choose Yes. Then your PC needs one restart."
+        } else {
+            "It starts with Windows and runs by itself."
+        });
+
+        let all = ui.max_rect();
+        let row = Rect::from_min_size(pos2(all.left(), all.bottom() - 38.0), vec2(all.width(), 38.0));
+        let mut bar = ui.new_child(egui::UiBuilder::new().max_rect(row).layout(egui::Layout::left_to_right(egui::Align::Center)));
+        if main_button(&mut bar, "Set it up").clicked() {
+            // One thing less to answer. The desktop and Start menu have it already.
+            self.want_pin = false;
+            self.finish_setup();
+            self.page = Page::Setup(STEPS);
+        }
+        if button(&mut bar, "Choose everything myself", true).clicked() {
+            self.page = Page::Setup(0);
+        }
+    }
+
     fn setup(&mut self, ui: &mut Ui, step: usize) {
-        const STEPS: usize = 6;
         if step >= STEPS {
             return self.ready(ui);
         }
@@ -874,8 +931,8 @@ impl App {
         let all = ui.max_rect();
         let row = Rect::from_min_size(pos2(all.left(), all.bottom() - 38.0), vec2(all.width(), 38.0));
         let mut bar = ui.new_child(egui::UiBuilder::new().max_rect(row).layout(egui::Layout::left_to_right(egui::Align::Center)));
-        if step > 0 && button(&mut bar, "Back", true).clicked() {
-            self.page = Page::Setup(step - 1);
+        if (step > 0 || !again) && button(&mut bar, "Back", true).clicked() {
+            self.page = if step > 0 { Page::Setup(step - 1) } else { Page::Quick };
         }
         if again && button(&mut bar, "Cancel", true).clicked() {
             self.page = Page::Curve;
@@ -910,6 +967,9 @@ impl App {
                 self.start_repair(Fix::Driver);
             }
         }
+        // The second half of a double click on the last page isn't meant for
+        // the button that is now in the same place.
+        let settled = self.ready_at.get_or_insert_with(Instant::now).elapsed() > Duration::from_millis(800);
         let needs = self.driver_needs();
         title(ui, match needs {
             _ if self.repair.is_some() || self.pin_first() => "Getting ready...",
@@ -939,9 +999,10 @@ impl App {
             line(ui, false, "Mouse driver", &step);
         } else {
             match (needs, &self.repaired) {
-                (Driver::Ready, _) => line(ui, true, "Games can feel your curve", ""),
+                (Driver::Ready, _) => line(ui, true, "Games can feel your curve", if self.with_windows { "From now on it runs by itself and starts with Windows. You can close this window and play." } else { "You can close this window and play. It keeps running until you restart your PC." }),
                 (Driver::Restart, _) => line(ui, false, "Restart your PC once", "The mouse driver is in. After the restart, games feel your curve and CurvePaw starts by itself. Save your work first."),
                 (_, Some((Fix::Driver, Err(why)))) => line(ui, false, "The mouse driver isn't in yet", why),
+                (Driver::Stuck, _) => line(ui, false, "Windows isn't loading the mouse driver", "Restart once more with Restart, not Shut down. If you see this again, press Install the driver. A security program may be blocking it."),
                 _ if !install::is_x64() => line(ui, false, "Games can't feel the curve on this PC", "It has an ARM processor, and Raw Accel's driver download doesn't support that. Practice works."),
                 _ => line(ui, false, "The mouse driver isn't in yet", "Until it is, the curve only works in Practice."),
             }
@@ -950,13 +1011,21 @@ impl App {
         let row = Rect::from_min_size(pos2(all.left(), all.bottom() - 38.0), vec2(all.width(), 38.0));
         let mut bar = ui.new_child(egui::UiBuilder::new().max_rect(row).layout(egui::Layout::left_to_right(egui::Align::Center)));
         let busy = self.repair.is_some();
-        if needs == Driver::Restart && !busy && main_button(&mut bar, "Restart now").clicked() {
+        let practice = if needs == Driver::Ready { "Start practice" } else { "Try practice" };
+        if matches!(needs, Driver::Restart | Driver::Stuck) && !busy && main_button(&mut bar, "Restart now").clicked() && settled {
             self.start_repair(Fix::Restart);
         }
-        if matches!(needs, Driver::Missing | Driver::Other) && !busy && install::is_x64() && main_button(&mut bar, "Install the driver").clicked() {
-            self.start_repair(Fix::Driver);
+        if !busy && install::is_x64() {
+            let asked = match needs {
+                Driver::Missing | Driver::Other => main_button(&mut bar, "Install the driver").clicked(),
+                Driver::Stuck => button(&mut bar, "Install the driver", true).clicked(),
+                _ => false,
+            };
+            if asked && settled {
+                self.start_repair(Fix::Driver);
+            }
         }
-        if (if needs == Driver::Ready { main_button(&mut bar, "Start practice") } else { button(&mut bar, "Start practice", true) }).clicked() {
+        if (if needs == Driver::Ready { main_button(&mut bar, practice) } else { button(&mut bar, practice, !busy) }).clicked() && settled {
             self.page = Page::Curve;
             self.practice = Some(Practice::new(self.shared.clone(), bar.ctx()));
         }
@@ -967,12 +1036,14 @@ impl App {
 
     fn finish_setup(&mut self) {
         let a = self.answers.clone();
+        let later = self.driver_needs() != Driver::Ready && install::is_x64();
         let curve = a.shape.shaped(a.slow, a.fast);
         let same = {
             let mut e = lock(&self.shared);
             let was = &e.profile.prefs;
             let same = e.profile.setup_done && (was.shape, was.slow, was.fast) == (a.shape, a.slow, a.fast);
             e.set_prefs(a);
+            e.profile.greet = later && !e.profile.setup_done;
             e.profile.setup_done = true;
             same
         };
@@ -1501,7 +1572,7 @@ impl eframe::App for App {
         };
         ctx.request_repaint_after(Duration::from_millis(wait));
 
-        if !matches!(self.page, Page::Setup(_)) {
+        if !matches!(self.page, Page::Setup(_) | Page::Quick) {
             egui::Panel::top("menu")
                 .exact_size(28.0)
                 .show_separator_line(false)
@@ -1521,6 +1592,11 @@ impl eframe::App for App {
             backdrop(ui, ui.max_rect());
             match self.page {
             Page::Curve => self.curve_page(ui),
+            Page::Quick => {
+                let inner = ui.max_rect().shrink2(vec2(40.0, 26.0));
+                let mut b = ui.new_child(egui::UiBuilder::new().max_rect(inner));
+                self.quick(&mut b);
+            }
             Page::Setup(step) => {
                 let inner = ui.max_rect().shrink2(vec2(40.0, 26.0));
                 let mut b = ui.new_child(egui::UiBuilder::new().max_rect(inner));
@@ -1539,6 +1615,16 @@ impl eframe::App for App {
     }
 }
 
+/// Questions in the long setup. The page after the last one shows how it went.
+const STEPS: usize = 6;
+
+/// Answers that suit someone who has never used a curve: close to how the
+/// mouse already feels, and nothing reading the screen until they say so.
+fn easy_start(a: &mut Prefs) {
+    (a.shape, a.slow, a.fast) = (Preset::GentleRamp, 0.90, 1.15);
+    a.watch = false;
+}
+
 const FOCUSES: [(Focus, &str); 4] = [
     (Focus::Small, "Small, exact aim"),
     (Focus::Tracking, "Following moving targets"),
@@ -1553,7 +1639,7 @@ const FIRE: [&str; 5] = ["Left button", "Right button", "Middle button", "Back s
 fn mouse_and_game(ui: &mut Ui, a: &mut Prefs, shared: &Shared) {
     let (mouse, measuring, measured, sens_found) = {
         let mut e = lock(shared);
-        (e.mouse.clone(), e.measuring.is_some(), e.measured.take(), e.sens_found.filter(|_| a.game == Game::CallOfDuty))
+        (e.mouse.clone(), e.measuring.is_some(), e.measured.take(), e.sens_of(a.game))
     };
     if let Some(dpi) = mouse.as_ref().map(|m| m.dpi).or(measured) {
         a.dpi = dpi;
@@ -1571,6 +1657,9 @@ fn mouse_and_game(ui: &mut Ui, a: &mut Prefs, shared: &Shared) {
         });
         if game != a.game {
             a.play(game);
+            if let Some(s) = lock(shared).sens_of(game) {
+                a.set_sens(s);
+            }
         }
         ui.end_row();
         ui.label("In-game sensitivity");
@@ -1724,7 +1813,8 @@ pub fn demo(app: &mut App, page: &str) {
     use crate::tuner::{Change, ChangeKind};
     {
         let mut e = lock(&app.shared);
-        e.profile.setup_done = true;
+        // The first-time pages look different once setup is done.
+        e.profile.setup_done = !(page == "quick" || page.starts_with("setup"));
         e.shown_speed = 6.4;
         let c = e.profile.active.scaled(|x| if x < 10.0 { 0.9 } else { 1.06 });
         if page != "curve" {
@@ -1778,6 +1868,14 @@ pub fn demo(app: &mut App, page: &str) {
         }
         "clips" => Page::Clips,
         "help" => Page::Help,
+        "quick" => Page::Quick,
+        // The page after setup, for each way the driver can be. Nothing is installed.
+        "missing" | "restart" | "stuck" => {
+            app.want_driver = false;
+            lock(&app.shared).driver = DriverState::Off(Problem::Missing);
+            app.driver_needs = Some((Instant::now(), match page { "missing" => Driver::Missing, "stuck" => Driver::Stuck, _ => Driver::Restart }));
+            Page::Setup(STEPS)
+        }
         p if p.starts_with("setup") => Page::Setup(p[5..].parse().unwrap_or(0)),
         _ => Page::Curve,
     };

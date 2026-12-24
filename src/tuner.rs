@@ -540,6 +540,8 @@ impl Habits {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Profile {
+    /// Setup ended with a restart to come, so say how it went afterwards.
+    pub greet: bool,
     pub setup_done: bool,
     pub prefs: Prefs,
     /// The curve the person asked for.
@@ -576,6 +578,7 @@ impl Default for Profile {
     fn default() -> Self {
         let c = Curve::default();
         Self {
+            greet: false,
             setup_done: false,
             prefs: Prefs::default(),
             wanted: c.clone(),

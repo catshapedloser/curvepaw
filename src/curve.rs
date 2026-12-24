@@ -358,7 +358,7 @@ impl Preset {
 
     pub fn about(self) -> &'static str {
         match self {
-            Preset::SlowThenFast => "Steady for small moves, quick for turns. Your Custom Curve shape.",
+            Preset::SlowThenFast => "Steady for small moves, quick for turns.",
             Preset::GentleRamp => "Speeds up little by little the faster you move.",
             Preset::EarlyBoost => "Picks up right away, then levels off.",
             Preset::Flat => "The same at every speed. No acceleration.",

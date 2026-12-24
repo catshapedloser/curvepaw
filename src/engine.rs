@@ -129,9 +129,9 @@ pub struct Engine {
     front: Option<Front>,
     /// The game in front, when it is one I know.
     pub playing: Option<Game>,
-    /// The sensitivity was read from the game's own settings.
-    pub sens_found: Option<f64>,
-    /// So was the field of view.
+    /// Sensitivities read from the games' own settings, last played first.
+    pub sens_found: Vec<crate::games::Found>,
+    /// Call of Duty's field of view, from the same place.
     pub fov_found: Option<f64>,
     /// What the mouse last said about itself.
     pub mouse: Option<Reading>,
@@ -194,7 +194,7 @@ impl Engine {
             clock: Instant::now(),
             front: None,
             playing: None,
-            sens_found: None,
+            sens_found: vec![],
             fov_found: None,
             measured: None,
             mouse: None,
@@ -208,6 +208,10 @@ impl Engine {
             missed: None,
             matches: 0,
         }
+    }
+
+    pub fn sens_of(&self, g: Game) -> Option<f64> {
+        self.sens_found.iter().find(|f| f.game == g).map(|f| f.sens)
     }
 
     /// New answers. What counts as a move depends on the mouse's DPI.
@@ -551,6 +555,10 @@ impl Engine {
 
     /// Corrects the in-game sensitivity when the screen shows a different one.
     fn check_sensitivity(&mut self) {
+        // Its own settings file knows better than a picture.
+        if self.sens_of(self.profile.prefs.game).is_some() {
+            return;
+        }
         let p = &mut self.profile.prefs;
         // Call of Duty's view is as wide as the player sets it, so the picture
         // can't tell. Its settings file can.
@@ -1082,26 +1090,23 @@ fn keep_settings_right(shared: Shared) {
             };
             if !busy {
                 let (said, can_ask) = (mouse::read(), mouse::can_ask());
-                let (sens, fov) = if game == Game::CallOfDuty {
-                    let at = crate::cod::folders();
-                    (crate::cod::find_sensitivity(&at), crate::cod::find_fov(&at))
-                } else {
-                    (None, None)
-                };
+                let at = crate::games::Places::here();
+                let found = at.look();
+                let fov = (game == Game::CallOfDuty).then(|| crate::cod::find_fov(&at.cod)).flatten();
                 let mut e = lock(&shared);
                 e.mouse_says(said);
                 if !can_ask {
                     // Another mouse now, of a kind that keeps it to itself.
                     e.mouse = None;
                 }
-                if let Some(s) = sens
+                e.sens_found = found;
+                if let Some(s) = e.sens_of(game)
                     && e.profile.prefs.game == game
                     && (s - e.profile.prefs.game_sens).abs() > 1e-4
                 {
                     e.profile.prefs.set_sens(s);
                     e.dirty = true;
                 }
-                e.sens_found = sens;
                 e.fov_found = fov;
             }
             // The first packet says which mouse it is, so look again soon.

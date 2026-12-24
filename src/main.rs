@@ -32,7 +32,7 @@ fn main() -> eframe::Result {
     keep_crash_notes(dir.join("crash.log"));
     windows::repair_startup();
     let profile = engine::load_or_new(&dir);
-    let minimized = std::env::args().any(|a| a == "--minimized") && profile.setup_done;
+    let minimized = std::env::args().any(|a| a == "--minimized") && profile.setup_done && !profile.greet;
     let shared = Arc::new(Mutex::new(engine::Engine::new(profile, dir)));
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")).unwrap_or_default();
     // Test pictures must not get in anyone's way: off the screen, never in

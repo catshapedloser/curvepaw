@@ -181,6 +181,11 @@ mod imp {
         (code == 0).then(|| String::from_utf16_lossy(&text[..size as usize / 2]).trim_end_matches('\0').to_owned())
     }
 
+    /// Where Steam keeps each account's game settings.
+    pub fn steam_folder() -> Option<PathBuf> {
+        read_text(HKEY_CURRENT_USER, r"Software\Valve\Steam", "SteamPath").map(PathBuf::from).filter(|p| p.is_absolute())
+    }
+
     /// Puts it in Settings, Apps, so it can be removed like anything else.
     fn register(exe: &Path) -> io::Result<()> {
         let path = exe.display();
@@ -685,6 +690,9 @@ mod other {
         Restart,
         Stuck,
         Other,
+    }
+    pub fn steam_folder() -> Option<std::path::PathBuf> {
+        None
     }
     pub fn begin(_: &std::path::Path) -> Option<i32> {
         None

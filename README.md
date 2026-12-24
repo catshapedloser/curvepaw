@@ -7,8 +7,10 @@ A Windows mouse curve editor, written in Rust, that learns how you aim and keeps
 ## Install it
 
 1. **[Download CurvePaw.exe](https://github.com/catshapedloser/curvepaw/releases/latest/download/CurvePaw.exe)** and open it. It is one file, it needs nothing else, and it sets itself up.
-2. Answer six questions and press Finish. Say Yes when Windows asks about the taskbar and the mouse driver.
-3. Press Restart now. After that, games feel your curve.
+2. Press **Set it up**. It fills in your game and sensitivity by itself where it can. Say Yes when Windows asks about the mouse driver.
+3. Press **Restart now**. After the restart it opens once to tell you it works, and from then on it runs by itself.
+
+The curve starts out close to a normal mouse. It reads your sensitivity from the settings files of Call of Duty, Valorant, Counter-Strike 2 and Apex Legends, and never changes them. To pick the curve, the limits and the rest yourself, press Choose everything myself.
 
 **If Windows says it doesn't know the app,** choose More info, then Run anyway. It says that because the file isn't signed. You can compare the file's SHA-256 with the one on the release page.
 
@@ -48,7 +50,7 @@ After that it runs by itself. Closing the window only minimizes it. Use File, Ex
 
 ## Watching your game, exactly
 
-- It uses Desktop Duplication, the same Windows feature screen recorders use. It is asked about during setup and has its own switch in Options.
+- It uses Desktop Duplication, the same Windows feature screen recorders use. It is off until you tick it, during setup or in Options.
 - It runs only while a window fills the screen and has the mouse, and reads up to 60 pictures a second to see how the view turns. To tell how a shot went, it goes by the game's own hit marker or kill badge.
 - Each picture is measured on your PC and dropped within a second. None are saved or sent. CurvePaw goes online only to get the mouse driver, when you tell it to, and to look at its own GitHub page for a new version.
 - It never opens, reads or changes the game, never draws over it, never shows you where anyone is, and never moves the mouse or shoots.
