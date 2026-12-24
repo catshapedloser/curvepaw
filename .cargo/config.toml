@@ -1,0 +1,3 @@
+# The C runtime goes into the .exe, so a PC needs nothing else to run it.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

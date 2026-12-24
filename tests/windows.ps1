@@ -118,14 +118,20 @@ Check "a deleted desktop shortcut stays deleted" (-not (Test-Path $desktop))
 
 Doctor "doctor-before" | Out-Null
 
-# The questions.
+# The one-page setup. The long way first: every question, then back again.
 Check "window can come to the front" (WaitFor 20 { Front })
-ClickAt 75 518
-foreach ($i in 1..4) { if ($arm) { Front | Out-Null }; ClickAt 175 518 }
+Shot "one-page"
+ClickAt 236 518
+foreach ($i in 1..5) { if ($arm) { Front | Out-Null }; ClickAt 175 518 }
 Shot "last-question"
 # A slow machine can lose this click to another window, so it gets a second try.
 function Saved { try { (Get-Content -Raw "$data\profile.json" | ConvertFrom-Json).setup_done } catch { $false } }
-foreach ($i in 1..2) { if (-not (Saved)) { Front | Out-Null; ClickAt 180 518; WaitFor 8 { Saved } | Out-Null } }
+$finish = 180
+# Windows 11 finishes the long way, which also asks for the taskbar pin. Server
+# takes the short way, the one button most people press.
+if ($os.ProductType -ne 1) { foreach ($i in 1..6) { ClickAt 84 518 }; Shot "one-page-again"; $finish = 80 }
+Check "nothing is saved before the last button" (-not (Saved))
+foreach ($i in 1..2) { if (-not (Saved)) { Front | Out-Null; ClickAt $finish 518; WaitFor 20 { Saved } | Out-Null } }
 Shot "finish"
 # Windows 11 asks about the taskbar in the bottom right corner. Say Yes. Server never asks.
 if ($os.ProductType -eq 1) {
@@ -141,7 +147,7 @@ Check "starts with Windows" ((Get-ItemProperty "HKCU:\Software\Microsoft\Windows
 
 if (-not $arm) {
   $svc = "HKLM:\SYSTEM\CurrentControlSet\Services\rawaccel"
-  Check "the driver installs from the Finish button" (WaitFor 90 { Test-Path $svc })
+  Check "the driver installs from that one button" (WaitFor 90 { Test-Path $svc })
   Start-Sleep 4
   Shot "driver-in"
   $f = (Get-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e96f-e325-11ce-bfc1-08002be10318}").UpperFilters

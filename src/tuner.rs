@@ -1,9 +1,10 @@
 //! Decides when to change the curve, by how much, and whether a change helped.
 
 use crate::curve::{Curve, Preset};
+use crate::potential::Potential;
 use crate::learn::{self, Evidence, Memory, Source, Stroke, Zone, at_knots, cm_per_s, knot_speed};
 use crate::rewards::Rewards;
-use crate::skills::{Skills, usual_ms};
+use crate::skills::{Drill, Skills, usual_ms};
 use crate::video::{Clip, Found};
 use serde::{Deserialize, Serialize};
 
@@ -539,6 +540,8 @@ impl Habits {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Profile {
+    /// Setup ended with a restart to come, so say how it went afterwards.
+    pub greet: bool,
     pub setup_done: bool,
     pub prefs: Prefs,
     /// The curve the person asked for.
@@ -552,6 +555,7 @@ pub struct Profile {
     pub versions: Vec<Version>,
     pub habits: Habits,
     pub skills: Skills,
+    pub potential: Potential,
     pub rewards: Rewards,
     /// Levels reached since the person last looked.
     #[serde(skip)]
@@ -574,6 +578,7 @@ impl Default for Profile {
     fn default() -> Self {
         let c = Curve::default();
         Self {
+            greet: false,
             setup_done: false,
             prefs: Prefs::default(),
             wanted: c.clone(),
@@ -583,6 +588,7 @@ impl Default for Profile {
             versions: vec![Version::new(c, "Your starting curve.".into(), Origin::ByHand)],
             habits: Habits::default(),
             skills: Skills::default(),
+            potential: Potential::default(),
             rewards: Rewards::default(),
             unlocked: vec![],
             since_change: 0,
@@ -644,6 +650,9 @@ fn goal_speeds() -> impl Iterator<Item = f64> {
 }
 
 const MIN_STROKES: u32 = 12;
+/// How far off the curve has to be before it moves, against how far off the
+/// answer itself may be.
+const SURE: f64 = 0.5;
 /// Shots one entry in the history covers while the curve is followed in small
 /// steps, and how far it may drift in that time.
 const STRETCH: f64 = 80.0;
@@ -662,6 +671,22 @@ fn clip_id(name: &str) -> u32 {
 
 
 impl Profile {
+    /// What the next round should bring out. Every third is mixed, so the hand
+    /// learns to use it and not just to do it.
+    pub fn drill(&self) -> Drill {
+        use crate::potential::{Pace, WORTH_IT};
+        if self.rewards.rounds % 3 == 2 {
+            return Drill::Mixed;
+        }
+        if self.potential.balance().is_some_and(|b| b.pace == Pace::Slower) {
+            return Drill::Control;
+        }
+        match self.potential.hidden() {
+            Some(h) if h.saved[h.most()] >= WORTH_IT => [Drill::Start, Drill::Speed, Drill::Control, Drill::Trust][h.most()],
+            _ => self.skills.drill(),
+        }
+    }
+
     pub fn observe_stroke(&mut self, s: &Stroke) {
         self.habits.stroke(s, self.prefs.dpi);
     }
@@ -759,6 +784,8 @@ impl Profile {
         self.active = redo(&self.active);
         self.prefs.dpi = self.prefs.dpi.clamp(100.0, 50000.0);
         self.prefs.game_sens = self.prefs.game_sens.clamp(0.001, 200.0);
+        self.memory.repair(self.prefs.dpi);
+        self.memory.set_dpi(self.prefs.dpi);
         if self.versions.is_empty() {
             self.versions.push(Version::new(self.active.clone(), "Your starting curve.".into(), Origin::ByHand));
         }
@@ -816,11 +843,10 @@ impl Profile {
         self.test = None;
     }
 
-    /// Counts mean a different hand speed now, so older shots say less.
-    pub fn dpi_changed(&mut self, was: f64) {
-        if (self.prefs.dpi / was).ln().abs() > 0.1 {
-            self.memory.discount(self.memory.len(), 0.3);
-        }
+    /// Counts mean a different hand speed now, so shots from before say less
+    /// until it changes back.
+    pub fn dpi_changed(&mut self) {
+        self.memory.set_dpi(self.prefs.dpi);
     }
 
     /// Grows with each new piece of evidence since the last change.
@@ -882,10 +908,16 @@ impl Profile {
     fn tune_step(&self) -> Option<(Change, f64)> {
         let cap = self.prefs.freedom.step();
         let fit = learn::fit(&self.home, &self.memory, self.prefs.freedom.reach());
+        let to_go = |s: f64| at_knots(&fit.shift, s) - (self.active.eval(s) / self.home.eval(s)).ln();
+        // Not before the shots, taken together, show a real difference. Chasing
+        // every wiggle would keep the curve moving for no reason.
+        let doubt: f64 = (0..learn::KNOTS).map(|i| (to_go(knot_speed(i)) / fit.give[i].max(1e-9)).powi(2)).sum();
+        if (doubt / learn::KNOTS as f64).sqrt() < SURE {
+            return None;
+        }
         let goal: Vec<(f64, f64, f64)> = goal_speeds()
             .map(|s| {
-                let now = (self.active.eval(s) / self.home.eval(s)).ln();
-                let step = (at_knots(&fit.shift, s) - now).clamp(-cap, cap);
+                let step = to_go(s).clamp(-cap, cap);
                 (s, self.active.eval(s) * step.exp(), 0.3 + at_knots(&fit.sure, s))
             })
             .collect();
@@ -894,12 +926,7 @@ impl Profile {
             .map(|i| (curve.eval(knot_speed(i)) / self.active.eval(knot_speed(i))).ln().abs())
             .fold(0.0, f64::max);
         // How far the shots say to go in all, of which this is one step.
-        let wanted = (0..learn::KNOTS)
-            .map(|i| {
-                let s = knot_speed(i);
-                (at_knots(&fit.shift, s) - (self.active.eval(s) / self.home.eval(s)).ln()).abs()
-            })
-            .fold(0.0, f64::max);
+        let wanted = (0..learn::KNOTS).map(|i| to_go(knot_speed(i)).abs()).fold(0.0, f64::max);
         // Less than this is noise, and at the limit there is nowhere to go.
         if wanted < 0.012 || biggest < 0.003 {
             return None;

@@ -102,6 +102,13 @@ impl Rewards {
         news
     }
 
+    /// Time in an aim check. It earns nothing, but the hand worked.
+    pub fn spent(&mut self, seconds: f64, today: u64) {
+        self.new_day(today);
+        self.seconds_today += seconds;
+        self.rounds_today += 1;
+    }
+
     fn new_day(&mut self, today: u64) {
         if today != self.last_day {
             self.days = if today == self.last_day + 1 { self.days + 1 } else { 1 };

@@ -2,6 +2,7 @@
 //! words, and fixes what it can. It also runs on its own, in plain Windows
 //! message boxes, for when the app's window won't open.
 
+use crate::clicks::Fault;
 use crate::install::{self, Driver};
 use crate::{driver, engine, windows};
 use std::path::Path;
@@ -100,11 +101,22 @@ pub fn examine(dir: &Path) -> Vec<Finding> {
     });
     if profile.as_ref().is_ok_and(|p| !p.prefs.watch || !p.prefs.learn_in_games) {
         all.push(note("Watching your game is off", "You can turn it on in Options. It learns from the mouse either way.", None));
+    } else if windows::strict_game_open() {
+        // Trying it takes a picture, and an anti-cheat is watching for that.
+        all.push(note("Watching wasn't tried", "Call of Duty is open, and its anti-cheat looks for programs that read the screen. Close it and look again.", None));
     } else {
         all.push(match crate::watch::try_screen() {
             Ok(_) => good("It can see the screen"),
             Err(code) => note("It can't see the screen right now", format!("It still learns from the mouse. Close other screen recorders, and update your graphics driver if this stays. (code {code:#x})"), None),
         });
+    }
+
+    if profile.as_ref().is_ok_and(|p| p.prefs.watch && p.prefs.learn_in_games && p.prefs.watch_strict) {
+        all.push(note(
+            "It reads the screen in Call of Duty",
+            "You turned that on. Its anti-cheat looks for programs that read the screen, and a ban can be permanent. To be safe, untick Watch Call of Duty too in Options. It still learns there from the mouse.",
+            None,
+        ));
     }
 
     all.push(match profile {
@@ -120,6 +132,13 @@ pub fn examine(dir: &Path) -> Vec<Finding> {
     let (n, last) = recent_clicks(&faults, crate::tuner::unix_now());
     if n > 0 {
         all.push(bad(format!("{n} mouse clicks went wrong this week"), format!("Send this report so it can be looked into. Last ones: {last}"), None));
+    }
+    if let Some(which) = worn_switch(&faults, crate::tuner::unix_now()) {
+        all.push(note(
+            format!("The {which} button on your mouse may be wearing out"),
+            "It let go and pressed again by itself, faster than a finger can. That fires twice or drops a held shot. A longer debounce time in your mouse's software helps, and a new switch or mouse fixes it.",
+            None,
+        ));
     }
     if install::custom_curve_driver() {
         all.push(note("Custom Curve's mouse driver is loaded too", "Every movement and click goes through two drivers. If clicks stick or come late, uninstall Custom Curve and restart.", None));
@@ -179,8 +198,22 @@ fn recent_clicks(text: &str, now: u64) -> (usize, String) {
         .filter_map(|l| l.split_once(&mark))
         .filter(|(when, _)| when.parse::<u64>().is_ok_and(|w| now.saturating_sub(w) < 7 * 86_400))
         .map(|(_, what)| what)
+        .filter(|what| !what.contains(Fault::Bounce.name()))
         .collect();
     (all.len(), all[all.len().saturating_sub(5)..].join("; "))
+}
+
+/// The button that bounced at least twice in a month. That is the mouse, so
+/// which version saw it doesn't matter.
+fn worn_switch(text: &str, now: u64) -> Option<&'static str> {
+    crate::clicks::NAMES.into_iter().find(|b| {
+        let (button, bounce) = (format!(": {b} button"), Fault::Bounce.name());
+        text.lines()
+            .filter(|l| l.contains(&button) && l.contains(bounce))
+            .filter(|l| l.split(' ').next().and_then(|w| w.parse::<u64>().ok()).is_some_and(|w| now.saturating_sub(w) < 30 * 86_400))
+            .count()
+            >= 2
+    })
 }
 
 fn recent_crash(text: &str, now: u64) -> Option<String> {
@@ -286,6 +319,17 @@ mod tests {
         assert_eq!(recent_crash(&text, 2_000_100).as_deref(), Some("boom"));
         assert_eq!(recent_crash(&text, 9_000_000), None);
         assert_eq!(recent_crash("", 5), None);
+    }
+
+    #[test]
+    fn a_worn_switch_is_not_a_fault_of_the_app() {
+        let v = env!("CARGO_PKG_VERSION");
+        let line = |t: u64, v: &str, b: &str, f: Fault| format!("{t} v{v}: {b} button, {}, in a game, watching the screen, 9.0 s after the last curve change\n", f.name());
+        let text = line(5_000_000, "0.4.0", "left", Fault::Bounce) + &line(5_100_000, v, "left", Fault::Bounce) + &line(5_100_001, v, "right", Fault::Stuck);
+        assert_eq!(worn_switch(&text, 5_200_000), Some("left"));
+        assert_eq!(recent_clicks(&text, 5_200_000).0, 1);
+        assert_eq!(worn_switch(&text, 9_000_000), None);
+        assert_eq!(worn_switch(&line(5_100_000, v, "left", Fault::Bounce), 5_200_000), None);
     }
 
     #[test]

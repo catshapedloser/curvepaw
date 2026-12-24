@@ -85,6 +85,10 @@ pub enum Drill {
     Speed,
     /// Their best shots need fewer fixes: one clean move.
     Control,
+    /// Their best shots begin sooner.
+    Start,
+    /// They land and then wait to click.
+    Trust,
     Mixed,
 }
 
@@ -93,6 +97,8 @@ impl Drill {
         match self {
             Drill::Speed => ("Beat the ring", "Your best shots start faster than the rest. Hit before the ring closes."),
             Drill::Control => ("One clean move", "Your best shots need fewer fixes. Land it in one move and don't rush."),
+            Drill::Start => ("Go on sight", "Your quick shots start sooner. Move the moment a target shows up. Extra points when you do."),
+            Drill::Trust => ("Click when you land", "You get there and then wait. Click as soon as you're on it. Extra points when you do."),
             Drill::Mixed => ("Click the yellow targets", "Aim the way you normally do, then follow the moving one."),
         }
     }

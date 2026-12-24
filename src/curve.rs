@@ -285,7 +285,8 @@ impl Curve {
 }
 
 /// `pts` is an anchor, zero to two bends, and an anchor, sorted by speed, so
-/// speed only ever rises along the line and a bisection finds the one match.
+/// speed only ever rises along the line and there is one match. Newton's method
+/// finds it in a few steps, and halving takes over wherever that would jump out.
 fn eval_segment(pts: &[Point], x: f64) -> f64 {
     let (a, d) = (pts[0], pts[pts.len() - 1]);
     if d.x - a.x < 1e-9 {
@@ -305,16 +306,26 @@ fn eval_segment(pts: &[Point], x: f64) -> f64 {
                 + t * t * t * f(&d)
         }
     };
-    let (mut lo, mut hi) = (0.0, 1.0);
-    for _ in 0..40 {
-        let mid = 0.5 * (lo + hi);
-        if at(mid, |p| p.x) < x {
-            lo = mid;
+    let rise = |t: f64| -> f64 {
+        let u = 1.0 - t;
+        if pts.len() == 3 {
+            2.0 * (u * (pts[1].x - a.x) + t * (d.x - pts[1].x))
         } else {
-            hi = mid;
+            3.0 * (u * u * (pts[1].x - a.x) + 2.0 * u * t * (pts[2].x - pts[1].x) + t * t * (d.x - pts[2].x))
         }
+    };
+    let (mut lo, mut hi) = (0.0, 1.0);
+    let mut t = (x - a.x) / (d.x - a.x);
+    for _ in 0..50 {
+        let off = at(t, |p| p.x) - x;
+        if off.abs() < 1e-10 {
+            break;
+        }
+        if off < 0.0 { lo = t } else { hi = t }
+        let next = t - off / rise(t);
+        t = if next > lo && next < hi { next } else { 0.5 * (lo + hi) };
     }
-    at(0.5 * (lo + hi), |p| p.y)
+    at(t, |p| p.y)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -347,7 +358,7 @@ impl Preset {
 
     pub fn about(self) -> &'static str {
         match self {
-            Preset::SlowThenFast => "Steady for small moves, quick for turns. Your Custom Curve shape.",
+            Preset::SlowThenFast => "Steady for small moves, quick for turns.",
             Preset::GentleRamp => "Speeds up little by little the faster you move.",
             Preset::EarlyBoost => "Picks up right away, then levels off.",
             Preset::Flat => "The same at every speed. No acceleration.",
@@ -459,6 +470,50 @@ mod tests {
             check_table(&p.shaped(0.4, 2.0));
             assert!((p.shaped(0.4, 2.0).eval(0.0) - 0.4).abs() < 1e-9);
             assert!((p.shaped(0.4, 2.0).eval(1e3) - 2.0).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn the_quick_way_finds_the_same_line() {
+        // The slow, certain way: 60 halvings.
+        let slow = |c: &Curve, x: f64| {
+            let p = c.points();
+            let (mut a, mut b);
+            let mut i = 0;
+            loop {
+                a = i;
+                b = a + 1;
+                while p[b].kind == Kind::Bend {
+                    b += 1;
+                }
+                if x <= p[b].x {
+                    break;
+                }
+                i = b;
+            }
+            let (mut lo, mut hi) = (0.0, 1.0);
+            let at = |t: f64, y: bool| {
+                let mut v: Vec<f64> = p[a..=b].iter().map(|q| if y { q.y } else { q.x }).collect();
+                while v.len() > 1 {
+                    v = v.windows(2).map(|w| w[0] + (w[1] - w[0]) * t).collect();
+                }
+                v[0]
+            };
+            for _ in 0..60 {
+                let mid = 0.5 * (lo + hi);
+                if at(mid, false) < x { lo = mid } else { hi = mid }
+            }
+            at(0.5 * (lo + hi), true)
+        };
+        let mut odd = vec![Curve::new(vec![Point::anchor(0.0, 0.5), Point::bend(0.0, 2.0), Point::bend(0.0, 0.3), Point::anchor(30.0, 1.0)])];
+        odd.push(Curve::new(vec![Point::anchor(0.0, 0.5), Point::bend(30.0, 2.0), Point::bend(30.0, 0.3), Point::anchor(30.0, 1.0)]));
+        odd.extend(Preset::ALL.map(Preset::curve));
+        for c in odd {
+            let end = c.points()[c.points().len() - 1].x;
+            for i in 1..4000 {
+                let x = end * f64::from(i) / 4000.0;
+                assert!((c.eval(x) - slow(&c, x)).abs() < 1e-4, "{x}: {} {}", c.eval(x), slow(&c, x));
+            }
         }
     }
 
